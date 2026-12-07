@@ -1,0 +1,66 @@
+name: compose-mcp
+
+services:
+  # Filtert die Docker-API: compose-mcp sieht nur, was hier freigegeben ist.
+  # Kein exec, kein build, kein swarm/secrets/system.
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    container_name: compose-mcp-socket-proxy
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      VOLUMES: 1
+      INFO: 1
+      VERSION: 1
+      PING: 1
+      EVENTS: 1
+      DISTRIBUTION: 1
+      # Schreibzugriffe (für COMPOSE_MCP_TIER=read auf 0 setzen)
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
+      EXEC: 0
+      BUILD: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs:
+      - /run
+    networks:
+      - compose-mcp
+    restart: unless-stopped
+
+  compose-mcp:
+    build: .
+    image: compose-mcp:latest
+    pull_policy: build
+    container_name: compose-mcp
+    depends_on:
+      - socket-proxy
+    # Benutzer, dem dein Stacks-Ordner gehört (`id` per SSH bzw. in den UGOS-Dateirechten nachsehen).
+    # Ohne diese Zeile läuft compose-mcp als root und neue Compose-Dateien gehören root.
+    user: "${PUID:-1000}:${PGID:-10}"
+    environment:
+      DOCKER_HOST: tcp://compose-mcp-socket-proxy:2375
+      COMPOSE_MCP_TOKEN: ${COMPOSE_MCP_TOKEN:?COMPOSE_MCP_TOKEN in .env setzen}
+      COMPOSE_MCP_TIER: ${COMPOSE_MCP_TIER:-operate}
+      COMPOSE_MCP_COMPOSE_ROOTS: ${STACKS_DIR:?STACKS_DIR in .env setzen}
+      # optional: nur diese Host-Header akzeptieren
+      # COMPOSE_MCP_ALLOWED_HOSTS: 192.168.178.58:8765
+    volumes:
+      # WICHTIG: 1:1 unter demselben Pfad mounten, sonst zeigen relative
+      # Bind-Mounts (./data) der verwalteten Projekte ins Leere.
+      - ${STACKS_DIR}:${STACKS_DIR}
+    ports:
+      - "8765:8765"
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - compose-mcp
+    restart: unless-stopped
+
+networks:
+  compose-mcp:

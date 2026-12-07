@@ -1,7 +1,7 @@
-# Tests bei jedem Push und Pull Request; Container-Image nach GHCR:
-#   Push auf main  -> ghcr.io/<owner>/compose-mcp:main und :sha-<kurz>
-#   Tag vX.Y.Z     -> :X.Y.Z, :X.Y und :latest (Release anlegen = Tag pushen)
-#   Pull Request   -> Image wird gebaut (Dockerfile-Check), aber nicht gepusht
+# Tests on every push and pull request; container image to GHCR:
+#   push to main   -> ghcr.io/<owner>/compose-mcp:main and :sha-<short>
+#   tag vX.Y.Z     -> :X.Y.Z, :X.Y and :latest (publishing a release pushes the tag)
+#   pull request   -> image is built (Dockerfile check) but not pushed
 name: CI
 
 on:
@@ -40,12 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Tag passt zur Version in Cargo.toml
+      - name: Tag matches the version in Cargo.toml
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
           if [ "v$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME passt nicht zu Cargo.toml ($v)"; exit 1
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml ($v)"; exit 1
           fi
 
       - uses: docker/setup-buildx-action@v4
@@ -70,11 +70,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Nur amd64: Die NAS hat einen Intel N100. Der Runner baut nativ, ohne QEMU.
+      # Multi-arch image for x86 servers and ARM hosts (Raspberry Pi 4/5, ARM NAS).
+      # The binary is cross-compiled on the amd64 runner, no QEMU (see Dockerfile).
       - uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

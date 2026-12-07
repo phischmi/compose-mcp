@@ -1,9 +1,9 @@
-//! compose-mcp – schlanker MCP-Server für Docker & Docker Compose.
+//! compose-mcp – a lean MCP server for Docker and Docker Compose.
 //!
-//! Modi:
-//!   compose-mcp              Streamable HTTP auf COMPOSE_MCP_LISTEN (Standard 0.0.0.0:8765, Pfad /mcp)
-//!   compose-mcp stdio        MCP über stdin/stdout (z. B. `docker exec -i compose-mcp /compose-mcp stdio`)
-//!   compose-mcp healthcheck  Für den Docker-HEALTHCHECK (FROM scratch hat kein curl)
+//! Modes:
+//!   compose-mcp              Streamable HTTP on COMPOSE_MCP_LISTEN (default 0.0.0.0:8765, path /mcp)
+//!   compose-mcp stdio        MCP over stdin/stdout (e.g. `docker exec -i compose-mcp /compose-mcp stdio`)
+//!   compose-mcp healthcheck  For the Docker HEALTHCHECK (a scratch image has no curl)
 
 mod compose;
 mod config;
@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
     }
     let stdio_mode = mode == "stdio";
 
-    // Logs immer nach stderr – stdout gehört im stdio-Modus dem MCP-Protokoll.
+    // Logs always go to stderr: in stdio mode, stdout belongs to the MCP protocol.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
@@ -58,11 +58,11 @@ async fn main() -> Result<()> {
 
     let cfg = Arc::new(Config::from_env(stdio_mode)?);
     let docker =
-        Arc::new(Docker::connect_with_defaults().context("Docker-Verbindung (DOCKER_HOST)")?);
+        Arc::new(Docker::connect_with_defaults().context("Docker connection (DOCKER_HOST)")?);
     let version = docker
         .version()
         .await
-        .context("Docker-Engine nicht erreichbar – DOCKER_HOST bzw. Socket-Proxy prüfen")?;
+        .context("Docker engine not reachable – check DOCKER_HOST and the socket proxy")?;
     let me = Arc::new(SelfInfo::detect(&docker).await);
     let proto = ComposeMcp::new(cfg.clone(), docker.clone(), me.clone());
 
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
         tools = proto.tool_count(),
         roots = %compose::fmt_roots(&cfg.compose_roots),
         own_project = me.project.as_deref().unwrap_or("-"),
-        "compose-mcp {} bereit",
+        "compose-mcp {} ready",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -83,9 +83,9 @@ async fn main() -> Result<()> {
     }
 
     let ct = CancellationToken::new();
-    // Zustandslos: jede Anfrage steht für sich. Kein Session-Speicher, und Clients
-    // verlieren nach einem Neustart von compose-mcp nicht ihre Verbindung.
-    // Origin-Prüfung: Anfragen aus Browsern (mit Origin-Header) werden abgelehnt.
+    // Stateless: every request stands on its own. No session store, and clients keep
+    // working after compose-mcp restarts.
+    // Origin check: requests from browsers (with an Origin header) are rejected.
     let mut http_cfg = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -109,12 +109,12 @@ async fn main() -> Result<()> {
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(token, auth))
         .route("/healthz", get(|| async { "ok" }))
-        // Äußerste Schicht: fremde Netze sehen nicht einmal den Token-Check.
+        // Outermost layer: foreign networks do not even reach the token check.
         .layer(middleware::from_fn_with_state(nets, only_allowed_nets));
 
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
-        .with_context(|| format!("Kann nicht auf {} lauschen", cfg.listen))?;
+        .with_context(|| format!("Cannot listen on {}", cfg.listen))?;
     tracing::info!("HTTP: http://{}/mcp", cfg.listen);
 
     axum::serve(
@@ -129,8 +129,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Nur Clients aus erlaubten Netzen (Standard: LAN/privat) zulassen.
-/// Loopback ist immer erlaubt: Das ist der Container selbst (Healthcheck).
+/// Only admit clients from allowed networks (default: private/LAN).
+/// Loopback is always allowed: that is the container itself (healthcheck).
 async fn only_allowed_nets(
     State(nets): State<Arc<Vec<IpNet>>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -141,12 +141,12 @@ async fn only_allowed_nets(
     if ip.is_loopback() || nets.iter().any(|n| n.contains(ip)) {
         next.run(req).await
     } else {
-        tracing::warn!(%peer, "Abgelehnt: Adresse nicht in COMPOSE_MCP_ALLOWED_NETS");
+        tracing::warn!(%peer, "Rejected: address not in COMPOSE_MCP_ALLOWED_NETS");
         (StatusCode::FORBIDDEN, "forbidden").into_response()
     }
 }
 
-/// Bearer-Token prüfen (konstante Laufzeit beim Vergleich).
+/// Check the bearer token (constant-time comparison).
 async fn auth(State(token): State<Arc<Option<String>>>, req: Request, next: Next) -> Response {
     let Some(expected) = token.as_ref() else {
         return next.run(req).await;
@@ -160,7 +160,7 @@ async fn auth(State(token): State<Arc<Option<String>>>, req: Request, next: Next
     if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
         next.run(req).await
     } else {
-        tracing::warn!("Abgelehnt: fehlendes/falsches Token");
+        tracing::warn!("Rejected: missing or wrong token");
         (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],

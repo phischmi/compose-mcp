@@ -25,12 +25,13 @@ use serde_json::{Value, json};
 use crate::{
     compose::{Compose, ComposeProject, RunOutput, fmt_roots},
     config::{Config, Tier},
+    files::Files,
     util::{drop_keys, human_bytes, redact_env_list, short_id, to_json, truncate_tail},
 };
 
 type ToolResult = Result<String, String>;
 
-/// Eigener Container/eigenes Compose-Projekt – davor schützen wir uns beim Stoppen.
+/// Our own container/compose project – protected against being stopped.
 #[derive(Debug, Default)]
 pub struct SelfInfo {
     pub container_id: Option<String>,
@@ -70,6 +71,7 @@ impl SelfInfo {
 pub struct ComposeMcp {
     docker: Arc<Docker>,
     compose: Compose,
+    files: Arc<Files>,
     cfg: Arc<Config>,
     me: Arc<SelfInfo>,
     tool_router: ToolRouter<Self>,
@@ -174,6 +176,10 @@ pub struct ComposeUpParams {
     /// Remove containers for services no longer in the compose file
     #[serde(default)]
     pub remove_orphans: bool,
+    /// Wait until services are running/healthy, up to 120s (default true).
+    /// Set false for one-shot jobs that exit on their own.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -201,6 +207,21 @@ pub struct ComposeWriteParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileRef {
+    /// Absolute path of a granted file (see file_list)
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileWriteParams {
+    /// Absolute path inside a writable grant (see file_list). New files and missing
+    /// directories may be created inside a granted directory.
+    pub path: String,
+    /// Complete new file content
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageRef {
     /// Image reference, e.g. "ghcr.io/owner/app:1.2" or "nginx:alpine"
     pub image: String,
@@ -222,37 +243,49 @@ pub struct PruneParams {
     pub all_unused: bool,
 }
 
-// ---------- Hilfsfunktionen ----------
+// ---------- Helpers ----------
 
 fn derr(e: bollard::errors::Error) -> String {
-    format!("Docker-API: {e}")
+    format!("Docker API: {e}")
+}
+
+/// Service names are passed to docker-compose as arguments – flags such as
+/// `--follow` or `--force-recreate` must not slip in this way.
+fn check_services(services: &[String]) -> Result<(), String> {
+    match services
+        .iter()
+        .find(|s| s.trim().is_empty() || s.starts_with('-'))
+    {
+        Some(bad) => Err(format!("Invalid service name '{bad}'")),
+        None => Ok(()),
+    }
 }
 
 fn parse_since(s: &str) -> Result<i32, String> {
     let s = s.trim();
     if let Ok(ts) = s.parse::<i64>() {
-        return i32::try_from(ts).map_err(|_| "Zeitstempel ungültig".into());
+        return i32::try_from(ts).map_err(|_| "Invalid timestamp".into());
     }
     let (num, unit) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = num
         .parse()
-        .map_err(|_| format!("'{s}' ist keine Zeitangabe (z. B. 15m, 2h, 1d)"))?;
+        .map_err(|_| format!("'{s}' is not a duration (e.g. 15m, 2h, 1d)"))?;
     let secs = match unit {
         "s" => n,
         "m" => n * 60,
         "h" => n * 3600,
         "d" => n * 86400,
-        _ => return Err(format!("'{s}': Einheit s, m, h oder d erwartet")),
+        _ => return Err(format!("'{s}': expected unit s, m, h or d")),
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs() as i64;
-    i32::try_from(now - secs).map_err(|_| "Zeitangabe außerhalb des Bereichs".into())
+    i32::try_from(now - secs).map_err(|_| "Duration out of range".into())
 }
 
 fn split_image(image: &str) -> (String, String) {
-    // Tag nur abtrennen, wenn ':' nach dem letzten '/' steht (Registry-Port nicht verwechseln).
+    // Only split off a tag if ':' comes after the last '/' (do not mistake a registry port).
     if image.contains('@') {
         return (image.to_string(), String::new());
     }
@@ -268,10 +301,10 @@ fn split_image(image: &str) -> (String, String) {
 
 fn run_result(action: &str, project: &str, out: RunOutput) -> ToolResult {
     let head = if out.success {
-        format!("✔ compose {action} für '{project}' erfolgreich")
+        format!("✔ compose {action} for '{project}' succeeded")
     } else {
         format!(
-            "✘ compose {action} für '{project}' fehlgeschlagen (Exit-Code {})",
+            "✘ compose {action} for '{project}' failed (exit code {})",
             out.exit_code.map_or("?".into(), |c| c.to_string())
         )
     };
@@ -351,6 +384,7 @@ impl ComposeMcp {
                 "version": env!("CARGO_PKG_VERSION"),
                 "tier": self.cfg.tier.as_str(),
                 "compose_roots": self.compose.roots(),
+                "granted_paths": self.files.grants(),
                 "own_container": self.me.container_name,
                 "own_project": self.me.project,
             }
@@ -481,7 +515,7 @@ impl ComposeMcp {
             }
         }
         if out.is_empty() {
-            return Ok("(keine Log-Zeilen)".into());
+            return Ok("(no log lines)".into());
         }
         Ok(truncate_tail(&out, self.cfg.max_output_bytes))
     }
@@ -517,7 +551,7 @@ impl ComposeMcp {
                     .await;
                 match s {
                     Ok(Some(s)) => stats_summary(&name, &s),
-                    Ok(None) => json!({ "name": name, "error": "keine Daten" }),
+                    Ok(None) => json!({ "name": name, "error": "no data" }),
                     Err(e) => json!({ "name": name, "error": e.to_string() }),
                 }
             }
@@ -633,6 +667,7 @@ impl ComposeMcp {
     /// Logs of all (or selected) services of a compose project.
     #[tool(annotations(read_only_hint = true))]
     async fn compose_logs(&self, Parameters(p): Parameters<ComposeLogsParams>) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         let mut args = vec![
             "logs".to_string(),
@@ -641,8 +676,7 @@ impl ComposeMcp {
             p.tail.unwrap_or(100).clamp(1, 2000).to_string(),
         ];
         if let Some(since) = p.since {
-            args.push("--since".into());
-            args.push(since);
+            args.push(format!("--since={since}"));
         }
         args.extend(p.services);
         let out = self.compose.run(&proj, &args).await?;
@@ -659,7 +693,7 @@ impl ComposeMcp {
                 proj.config_files
             }
             (None, Some(path)) => vec![self.compose.resolve_compose_file(&path, false)?],
-            _ => return Err("Genau einen von 'project' oder 'path' angeben".into()),
+            _ => return Err("Give exactly one of 'project' or 'path'".into()),
         };
         let mut out = String::new();
         for f in files {
@@ -673,6 +707,90 @@ impl ComposeMcp {
         }
         Ok(truncate_tail(&out, self.cfg.max_output_bytes))
     }
+
+    /// Variable names defined in a project's .env file (values are never shown), which of them
+    /// are empty, and which variables the compose files use without a default but .env lacks.
+    #[tool(annotations(read_only_hint = true))]
+    async fn compose_env_keys(&self, Parameters(p): Parameters<ProjectRef>) -> ToolResult {
+        let proj = self.compose.managed_project(&p.project).await?;
+        to_json(&self.compose.env_overview(&proj).await?)
+    }
+}
+
+// ---------- Tools: granted files ----------
+
+#[tool_router(router = files_read_router)]
+impl ComposeMcp {
+    /// List the extra files and directories the user granted (e.g. a Traefik configuration),
+    /// with the files in them and whether they are writable. Secret files are never listed.
+    #[tool(annotations(read_only_hint = true))]
+    async fn file_list(&self) -> ToolResult {
+        let files = self.files.clone();
+        let list = tokio::task::spawn_blocking(move || files.list())
+            .await
+            .map_err(|e| e.to_string())?;
+        to_json(&list)
+    }
+
+    /// Read a granted file (absolute path, see file_list). Text files only.
+    #[tool(annotations(read_only_hint = true))]
+    async fn file_read(&self, Parameters(p): Parameters<FileRef>) -> ToolResult {
+        let path = self.files.resolve(&p.path, false)?;
+        let size = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| e.to_string())?
+            .len();
+        if size > self.cfg.max_output_bytes as u64 {
+            return Err(format!(
+                "{} is too large ({}, limit COMPOSE_MCP_MAX_OUTPUT_BYTES)",
+                path.display(),
+                human_bytes(size)
+            ));
+        }
+        let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|_| format!("{} is not a text file", path.display()))
+    }
+}
+
+#[tool_router(router = files_write_router)]
+impl ComposeMcp {
+    /// Create or overwrite a file inside a writable grant (absolute path, see file_list).
+    /// The previous version is kept as <file>.bak. The content is not validated, so read the
+    /// file first and keep its format. Traefik reloads files placed directly in its watched
+    /// directory by itself (not in subdirectories); other services, and Traefik's static
+    /// configuration, need container_restart to pick up the change.
+    #[tool(annotations(destructive_hint = true))]
+    async fn file_write(&self, Parameters(p): Parameters<FileWriteParams>) -> ToolResult {
+        let mut path = self.files.resolve(&p.path, true)?;
+        let existed = path.exists();
+        if !existed {
+            let dir = path.parent().ok_or("Path has no directory")?;
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            // Check again now that the directories exist (rules out symlink tricks).
+            path = self.files.resolve(&p.path, true)?;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if existed {
+            tokio::fs::copy(&path, path.with_file_name(format!("{name}.bak")))
+                .await
+                .map_err(|e| format!("Backup failed: {e}"))?;
+        }
+        // Written in place, not via rename: a file bind-mounted on its own into another
+        // container (e.g. traefik.yml) keeps its inode, so the container sees the change.
+        tokio::fs::write(&path, &p.content)
+            .await
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(if existed {
+            format!("✔ {} updated (backup: {name}.bak)", path.display())
+        } else {
+            format!("✔ {} created", path.display())
+        })
+    }
 }
 
 // ---------- Tools: operate ----------
@@ -681,14 +799,14 @@ impl ComposeMcp {
     fn guard_self_container(&self, container: &str, action: &str) -> Result<(), String> {
         if self.me.is_me(container) {
             return Err(format!(
-                "'{container}' ist compose-mcp selbst – {action} würde die laufende Verbindung kappen. Bitte manuell ausführen."
+                "'{container}' is compose-mcp itself – {action} would cut the current connection. Please do it manually."
             ));
         }
         Ok(())
     }
 
-    /// Blockt Aktionen, die den eigenen Container treffen würden
-    /// (ganzes eigenes Projekt oder explizit der eigene Service).
+    /// Blocks actions that would hit our own container
+    /// (our whole project, or explicitly our own service).
     fn guard_self_project(
         &self,
         project: &ComposeProject,
@@ -704,7 +822,7 @@ impl ComposeMcp {
                 .is_none_or(|s| services.contains(s));
         if own_project && hits_me {
             return Err(format!(
-                "Projekt '{}' enthält compose-mcp selbst – {action} würde die laufende Verbindung kappen. Bitte manuell ausführen.",
+                "Project '{}' contains compose-mcp itself – {action} would cut the current connection. Please do it manually.",
                 project.name
             ));
         }
@@ -717,6 +835,7 @@ impl ComposeMcp {
         p: ProjectServices,
         protect_self: bool,
     ) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         if protect_self {
             self.guard_self_project(&proj, &p.services, &format!("compose {action}"))?;
@@ -737,13 +856,13 @@ impl ComposeMcp {
             .start_container(&p.container, None::<StartContainerOptions>)
             .await
             .map_err(derr)?;
-        Ok(format!("✔ {} gestartet", p.container))
+        Ok(format!("✔ {} started", p.container))
     }
 
     /// Stop a running container (10s grace period).
     #[tool(annotations(destructive_hint = false))]
     async fn container_stop(&self, Parameters(p): Parameters<ContainerRef>) -> ToolResult {
-        self.guard_self_container(&p.container, "Stoppen")?;
+        self.guard_self_container(&p.container, "stopping")?;
         self.docker
             .stop_container(
                 &p.container,
@@ -754,13 +873,13 @@ impl ComposeMcp {
             )
             .await
             .map_err(derr)?;
-        Ok(format!("✔ {} gestoppt", p.container))
+        Ok(format!("✔ {} stopped", p.container))
     }
 
     /// Restart a container.
     #[tool(annotations(destructive_hint = false))]
     async fn container_restart(&self, Parameters(p): Parameters<ContainerRef>) -> ToolResult {
-        self.guard_self_container(&p.container, "Neustarten")?;
+        self.guard_self_container(&p.container, "restarting")?;
         self.docker
             .restart_container(
                 &p.container,
@@ -771,7 +890,7 @@ impl ComposeMcp {
             )
             .await
             .map_err(derr)?;
-        Ok(format!("✔ {} neu gestartet", p.container))
+        Ok(format!("✔ {} restarted", p.container))
     }
 
     /// Pull an image from its registry.
@@ -800,23 +919,19 @@ impl ComposeMcp {
     /// `compose up -d` – create/update and start a project (or selected services).
     #[tool(annotations(destructive_hint = false))]
     async fn compose_up(&self, Parameters(p): Parameters<ComposeUpParams>) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         let pull = p.pull.as_deref().unwrap_or("missing");
         if !["always", "missing", "never"].contains(&pull) {
-            return Err("pull muss 'always', 'missing' oder 'never' sein".into());
+            return Err("pull must be 'always', 'missing' or 'never'".into());
         }
         if p.force_recreate {
             self.guard_self_project(&proj, &p.services, "compose up --force-recreate")?;
         }
-        let mut args = vec![
-            "up".to_string(),
-            "-d".into(),
-            "--wait".into(),
-            "--wait-timeout".into(),
-            "120".into(),
-            "--pull".into(),
-            pull.into(),
-        ];
+        let mut args = vec!["up".to_string(), "-d".into(), "--pull".into(), pull.into()];
+        if p.wait.unwrap_or(true) {
+            args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
+        }
         if p.force_recreate {
             args.push("--force-recreate".into());
         }
@@ -833,7 +948,7 @@ impl ComposeMcp {
     #[tool(annotations(destructive_hint = true))]
     async fn compose_down(&self, Parameters(p): Parameters<ComposeDownParams>) -> ToolResult {
         if p.remove_volumes && self.cfg.tier < Tier::Admin {
-            return Err("remove_volumes erfordert COMPOSE_MCP_TIER=admin".into());
+            return Err("remove_volumes requires COMPOSE_MCP_TIER=admin".into());
         }
         let proj = self.compose.managed_project(&p.project).await?;
         self.guard_self_project(&proj, &[], "compose down")?;
@@ -886,13 +1001,13 @@ impl ComposeMcp {
         Parameters(p): Parameters<ComposeWriteParams>,
     ) -> ToolResult {
         let path = self.compose.resolve_compose_file(&p.path, true)?;
-        let dir = path.parent().ok_or("Pfad ohne Ordner")?.to_path_buf();
-        // Ordner merken, die wir neu anlegen – bei Fehlern werden sie wieder entfernt.
+        let dir = path.parent().ok_or("Path has no directory")?.to_path_buf();
+        // Remember the directories we create – they are removed again on errors.
         let mut created: Vec<std::path::PathBuf> = Vec::new();
         let mut d = dir.as_path();
         while !d.exists() {
             created.push(d.to_path_buf());
-            d = d.parent().ok_or("Pfad ohne Ordner")?;
+            d = d.parent().ok_or("Path has no directory")?;
         }
         tokio::fs::create_dir_all(&dir)
             .await
@@ -902,10 +1017,10 @@ impl ComposeMcp {
                 let _ = tokio::fs::remove_dir(&d).await;
             }
         };
-        // Nach dem Anlegen erneut prüfen (Symlinks im neu angelegten Pfad ausschließen).
+        // Check again after creating (rules out symlinks in the new path).
         if !self.compose.is_within_roots(&dir) {
             cleanup(created).await;
-            return Err("Zielordner liegt außerhalb der Compose-Roots".into());
+            return Err("Target directory is outside the compose roots".into());
         }
 
         let file_name = path
@@ -929,7 +1044,7 @@ impl ComposeMcp {
             let _ = tokio::fs::remove_file(&tmp).await;
             cleanup(created).await;
             return Err(format!(
-                "✘ Validierung fehlgeschlagen, nichts geschrieben:\n{}",
+                "✘ Validation failed, nothing written:\n{}",
                 check.output
             ));
         }
@@ -939,15 +1054,15 @@ impl ComposeMcp {
             let bak = dir.join(format!("{file_name}.bak"));
             tokio::fs::copy(&path, &bak)
                 .await
-                .map_err(|e| format!("Backup fehlgeschlagen: {e}"))?;
+                .map_err(|e| format!("Backup failed: {e}"))?;
         }
         tokio::fs::rename(&tmp, &path)
             .await
             .map_err(|e| e.to_string())?;
         let mut msg = format!(
-            "✔ {} {} (validiert{})",
+            "✔ {} {} (validated{})",
             path.display(),
-            if existed { "aktualisiert" } else { "angelegt" },
+            if existed { "updated" } else { "created" },
             if existed {
                 format!(", Backup: {file_name}.bak")
             } else {
@@ -956,12 +1071,14 @@ impl ComposeMcp {
         );
 
         if p.deploy {
-            // Projekt frisch über das Dateisystem auflösen (Name kann aus `name:` kommen).
+            // Resolve the project afresh via the filesystem (the name may come from `name:`).
             let all = self.compose.discover().await?;
             let proj = all
                 .into_iter()
                 .find(|pr| pr.managed && pr.config_files.iter().any(|f| f == &path))
-                .ok_or("Geschrieben, aber Projekt für Deploy nicht gefunden – compose_up manuell aufrufen")?;
+                .ok_or(
+                    "Written, but the project for deploy was not found – call compose_up yourself",
+                )?;
             let out = self
                 .compose
                 .run(
@@ -987,7 +1104,7 @@ impl ComposeMcp {
     /// Remove a container.
     #[tool(annotations(destructive_hint = true))]
     async fn container_remove(&self, Parameters(p): Parameters<RemoveParams>) -> ToolResult {
-        self.guard_self_container(&p.target, "Entfernen")?;
+        self.guard_self_container(&p.target, "removing")?;
         self.docker
             .remove_container(
                 &p.target,
@@ -999,7 +1116,7 @@ impl ComposeMcp {
             )
             .await
             .map_err(derr)?;
-        Ok(format!("✔ Container {} entfernt", p.target))
+        Ok(format!("✔ Container {} removed", p.target))
     }
 
     /// Remove an image.
@@ -1017,7 +1134,7 @@ impl ComposeMcp {
             )
             .await
             .map_err(derr)?;
-        Ok(format!("✔ {} entfernt ({} Einträge)", p.target, res.len()))
+        Ok(format!("✔ {} removed ({} entries)", p.target, res.len()))
     }
 
     /// Remove unused images (dangling only, or all unused with all_unused=true).
@@ -1033,7 +1150,7 @@ impl ComposeMcp {
             .await
             .map_err(derr)?;
         Ok(format!(
-            "✔ {} Images entfernt, {} freigegeben",
+            "✔ {} images removed, {} reclaimed",
             res.images_deleted.map_or(0, |d| d.len()),
             human_bytes(res.space_reclaimed.unwrap_or(0).max(0) as u64)
         ))
@@ -1044,15 +1161,23 @@ impl ComposeMcp {
 
 impl ComposeMcp {
     pub fn new(cfg: Arc<Config>, docker: Arc<Docker>, me: Arc<SelfInfo>) -> Self {
+        let files = Arc::new(Files::new(cfg.grants.clone()));
         let mut router = Self::read_router();
+        if !files.grants().is_empty() {
+            router += Self::files_read_router();
+        }
         if cfg.tier >= Tier::Operate {
             router += Self::operate_router();
         }
         if cfg.tier >= Tier::Admin {
             router += Self::admin_router();
+            if files.any_writable() {
+                router += Self::files_write_router();
+            }
         }
         Self {
             compose: Compose::new(cfg.clone(), docker.clone()),
+            files,
             docker,
             cfg,
             me,
@@ -1074,12 +1199,19 @@ impl ServerHandler for ComposeMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(format!(
-                "Manages Docker and Docker Compose on a home NAS. Tier: {}. Compose roots: {}. \
+                "Manages Docker and Docker Compose on a home server. Tier: {}. Compose roots: {}. \
                  Prefer compose_* tools for containers that belong to a compose project. \
                  Before changing a compose file, read it with compose_read_file. \
-                 Keep log output small with tail/since/grep.",
+                 compose_env_keys shows which .env variables exist (names only). \
+                 Keep log output small with tail/since/grep.{}",
                 self.cfg.tier.as_str(),
-                fmt_roots(self.compose.roots())
+                fmt_roots(self.compose.roots()),
+                if self.files.grants().is_empty() {
+                    ""
+                } else {
+                    " The user granted extra files (e.g. a reverse proxy configuration): \
+                     file_list shows them; read a file before changing it."
+                }
             ))
     }
 }
@@ -1103,6 +1235,15 @@ mod tests {
             split_image("ghcr.io/o/app:1.2"),
             ("ghcr.io/o/app".into(), "1.2".into())
         );
+    }
+
+    #[test]
+    fn services() {
+        assert!(check_services(&[]).is_ok());
+        assert!(check_services(&["web".into(), "db-1".into()]).is_ok());
+        assert!(check_services(&["--follow".into()]).is_err());
+        assert!(check_services(&["-f".into()]).is_err());
+        assert!(check_services(&[" ".into()]).is_err());
     }
 
     #[test]

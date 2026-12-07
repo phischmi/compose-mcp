@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-/// Behält das Ende eines Textes (Fehler stehen meist unten) und kürzt auf `max` Bytes.
+/// Keeps the end of a text (errors are usually at the bottom) and truncates to `max` bytes.
 pub fn truncate_tail(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -12,14 +12,15 @@ pub fn truncate_tail(s: &str, max: usize) -> String {
     }
     let cut = &s[start..];
     let cut = cut.find('\n').map(|i| &cut[i + 1..]).unwrap_or(cut);
-    format!("[… {} Bytes gekürzt …]\n{cut}", s.len() - cut.len())
+    format!("[… {} bytes truncated …]\n{cut}", s.len() - cut.len())
 }
 
+/// Compact JSON: about a third fewer tokens than pretty-printed.
 pub fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
-    serde_json::to_string_pretty(v).map_err(|e| e.to_string())
+    serde_json::to_string(v).map_err(|e| e.to_string())
 }
 
-/// Ersetzt Werte in `KEY=VALUE`-Listen durch `***` (Container-Env).
+/// Replaces the values in `KEY=VALUE` lists with `***` (container env).
 pub fn redact_env_list(v: &mut Value) {
     if let Value::Array(items) = v {
         for item in items {
@@ -32,7 +33,7 @@ pub fn redact_env_list(v: &mut Value) {
     }
 }
 
-/// Entfernt Felder aus einem JSON-Objekt.
+/// Removes fields from a JSON object.
 pub fn drop_keys(v: &mut Value, keys: &[&str]) {
     if let Value::Object(map) = v {
         for k in keys {

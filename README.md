@@ -1,92 +1,149 @@
 # compose-mcp
 
-Schlanker MCP-Server für Docker und Docker Compose, geschrieben in Rust.
-Gedacht für den lokalen Betrieb auf der NAS, angebunden an Claude Code und Claude Desktop.
+A lean MCP server for Docker and Docker Compose, written in Rust.
+Made to run locally on a home server or NAS and to be used from Claude Code and Claude Desktop.
 
-- **Image:** `FROM scratch`, enthält nur zwei statische Binaries: compose-mcp (~5 MB) und docker-compose (~45 MB)
-- **Transport:** Streamable HTTP (`/mcp`) mit Bearer-Token, alternativ stdio
-- **Compose:** volle Unterstützung über das gebündelte offizielle `docker-compose`
-- **Abgesichert:** Berechtigungsstufen, Socket-Proxy, Pfadschutz, Schutz vor Selbstabschuss
+- **Image:** `FROM scratch` for amd64 and arm64, with just two static binaries: compose-mcp (~4 MB) and docker-compose (~45 MB)
+- **Transport:** Streamable HTTP (`/mcp`, stateless) with a bearer token, LAN only; stdio as an alternative
+- **Compose:** full support through the bundled official `docker-compose`
+- **Guarded:** permission tiers, socket proxy, path guard, protection against shutting itself down
+- **Extra files:** grant single files or directories, e.g. your Traefik configuration
 
 ## Tools
 
-| Stufe | Tools |
+| Tier | Tools |
 |---|---|
-| `read` | `docker_info`, `container_list`, `container_inspect` (Env-Werte geschwärzt), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file` |
-| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (mit `--wait`), `compose_down`, `compose_restart/stop/start/pull` |
-| `admin` | + `compose_write_file` (validiert per `compose config`, legt `.bak` an, optional direkt deployen), `container_remove`, `image_remove`, `image_prune`, `compose_down` mit `remove_volumes` |
+| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss); with granted paths: `file_list`, `file_read` |
+| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull` |
+| `admin` | + `compose_write_file` (validated with `compose config`, keeps a `.bak`, can deploy right away), `container_remove`, `image_remove`, `image_prune`, `compose_down` with `remove_volumes`; with write grants: `file_write` (keeps a `.bak`) |
 
-Jede Stufe schließt die vorherigen ein. Tools höherer Stufen werden gar nicht erst angeboten.
+Each tier includes the ones before it. Tools of higher tiers are not offered at all.
 
-## Installation auf der NAS
+## Installation
+
+You only need `compose.yaml` and `.env.example`. The image comes prebuilt from ghcr.io.
 
 ```bash
-# Repo nach z. B. /volume1/docker/compose-mcp kopieren
+# copy compose.yaml and .env.example to e.g. /volume1/docker/compose-mcp
 cd /volume1/docker/compose-mcp
 cp .env.example .env
-openssl rand -hex 32        # → als COMPOSE_MCP_TOKEN in .env eintragen
-# STACKS_DIR, PUID/PGID in .env anpassen
-docker compose up -d --build
-docker logs compose-mcp        # "compose-mcp … bereit", Tool-Anzahl, erkannte Roots
+openssl rand -hex 32        # → put it into .env as COMPOSE_MCP_TOKEN
+# adjust STACKS_DIR, BIND_IP, PUID/PGID in .env
+docker compose up -d
+docker logs compose-mcp        # "compose-mcp … ready", tool count, detected roots
 ```
 
-Der erste Build dauert auf dem N100 ein paar Minuten (Release-Build mit LTO).
+Update: `docker compose pull && docker compose up -d`. Run this outside of compose-mcp: it refuses
+to restart itself.
 
-**Pfade 1:1 mounten:** `STACKS_DIR` wird im Container unter demselben Pfad eingehängt wie auf dem Host.
-Nur so stimmen `working_dir` aus den Compose-Labels und relative Bind-Mounts (`./data`) der verwalteten Projekte.
-Projekte außerhalb von `STACKS_DIR` werden zwar angezeigt (`managed: false`), lassen sich aber nicht steuern.
+To build the image yourself, replace the `image:` line in `compose.yaml` with `build: .`.
 
-## Clients einbinden
+**Mount paths 1:1:** `STACKS_DIR` is mounted into the container under the same path as on the host.
+Only then do `working_dir` from the compose labels and relative bind mounts (`./data`) of the managed
+projects match. Projects outside `STACKS_DIR` are listed (`managed: false`) but cannot be controlled.
+
+## Granting extra files (e.g. Traefik)
+
+Besides compose files, Claude can read and write files you grant explicitly. Set them in `.env`,
+several separated by `:`. A directory covers everything below it.
+
+```bash
+READ_PATHS=/volume1/docker/traefik/traefik.yml   # read only
+WRITE_PATHS=/volume1/docker/traefik/dynamic      # read and write (admin tier)
+```
+
+- The most specific grant wins: a file or subdirectory in `READ_PATHS` stays read-only inside a
+  directory in `WRITE_PATHS`. If the same path is in both lists, read-only wins.
+
+  ```bash
+  WRITE_PATHS=/volume1/docker/traefik/dynamic
+  READ_PATHS=/volume1/docker/traefik/traefik.yml:/volume1/docker/traefik/dynamic/tls.yml
+  ```
+
+- The paths must be visible in the container under the same path: below `STACKS_DIR`, or add a
+  1:1 volume in `compose.yaml`. The files must be writable for `PUID`/`PGID`.
+- Env files, private keys (`*.key`, `*.pem`, …), `acme*.json` and htpasswd files are never
+  accessible, not even inside a granted directory or through a symlink.
+- Compose files cannot be written this way; `compose_write_file` validates them.
+- Files are written in place, so a file bind-mounted on its own (e.g. `traefik.yml`) stays in sync
+  with the container that uses it.
+- Traefik reloads its dynamic configuration by itself, but only for files directly in the watched
+  directory. Changes to the static configuration need a restart of the Traefik container.
+- Secrets written directly into granted files (e.g. inline basic auth users) are readable.
+
+## Connecting clients
 
 **Claude Code**
 
 ```bash
-claude mcp add --scope user --transport http compose-mcp http://192.168.178.58:8765/mcp \
+claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:8765/mcp \
   --header "Authorization: Bearer <TOKEN>"
 ```
 
-**Claude Desktop** (`claude_desktop_config.json`, Brücke über `mcp-remote`)
+**Claude Desktop** (`claude_desktop_config.json`, bridged through `mcp-remote`)
 
 ```json
 {
   "mcpServers": {
     "compose-mcp": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "http://192.168.178.58:8765/mcp",
-               "--allow-http", "--header", "Authorization:${DW_AUTH}"],
-      "env": { "DW_AUTH": "Bearer <TOKEN>" }
+      "args": ["-y", "mcp-remote", "http://192.168.1.10:8765/mcp",
+               "--allow-http", "--header", "Authorization:${AUTH_HEADER}"],
+      "env": { "AUTH_HEADER": "Bearer <TOKEN>" }
     }
   }
 }
 ```
 
-**Alternative stdio** (ohne HTTP, z. B. per SSH): `docker exec -i compose-mcp /compose-mcp stdio`
+**stdio as an alternative** (no HTTP, e.g. over SSH): `docker exec -i compose-mcp /compose-mcp stdio`
 
-## Konfiguration (Env)
+## Configuration (env)
 
-| Variable | Standard | Bedeutung |
+| Variable | Default | Meaning |
 |---|---|---|
-| `COMPOSE_MCP_TIER` | `operate` | `read`, `operate` oder `admin` |
-| `COMPOSE_MCP_TOKEN` / `COMPOSE_MCP_TOKEN_FILE` | – | Pflicht für HTTP (≥ 24 Zeichen) |
-| `COMPOSE_MCP_COMPOSE_ROOTS` | – | Erlaubte Projekt-Ordner, mehrere mit `:` getrennt |
-| `COMPOSE_MCP_LISTEN` | `0.0.0.0:8765` | Adresse und Port |
-| `COMPOSE_MCP_ALLOWED_HOSTS` | leer (aus) | Komma-Liste erlaubter `Host`-Header |
-| `COMPOSE_MCP_COMPOSE_TIMEOUT_SECS` | `600` | Maximale Laufzeit eines Compose-Befehls |
-| `COMPOSE_MCP_MAX_OUTPUT_BYTES` | `65536` | Ausgaben werden auf das Ende gekürzt |
-| `COMPOSE_MCP_LOG` | `info,rmcp=warn` | tracing-Filter |
-| `DOCKER_HOST` | Unix-Socket | im Compose-Setup der Socket-Proxy |
+| `COMPOSE_MCP_TIER` | `operate` | `read`, `operate` or `admin` |
+| `COMPOSE_MCP_TOKEN` / `COMPOSE_MCP_TOKEN_FILE` | – | Required for HTTP (≥ 24 characters) |
+| `COMPOSE_MCP_COMPOSE_ROOTS` | – | Allowed project directories, several separated by `:` |
+| `COMPOSE_MCP_READ_PATHS` | – | Extra files/directories readable by Claude, separated by `:` (`READ_PATHS` in `.env`) |
+| `COMPOSE_MCP_WRITE_PATHS` | – | Extra files/directories also writable in the admin tier (`WRITE_PATHS` in `.env`) |
+| `COMPOSE_MCP_LISTEN` | `0.0.0.0:8765` | Address and port |
+| `COMPOSE_MCP_ALLOWED_NETS` | private networks | Comma-separated client networks (CIDR), e.g. `192.168.1.0/24`. Default: `10/8`, `172.16/12`, `192.168/16`, link-local, IPv6 ULA. Loopback is always allowed. Add VPNs such as Tailscale (`100.64.0.0/10`) if needed. Rejected addresses are logged |
+| `COMPOSE_MCP_ALLOWED_HOSTS` | empty (off) | Comma-separated allowed `Host` headers |
+| `COMPOSE_MCP_COMPOSE_TIMEOUT_SECS` | `600` | Maximum run time of a compose command |
+| `COMPOSE_MCP_MAX_OUTPUT_BYTES` | `65536` | Output is truncated, keeping the end |
+| `COMPOSE_MCP_LOG` | `info,rmcp=warn` | tracing filter |
+| `DOCKER_HOST` | Unix socket | the socket proxy in the compose setup |
 
-## Sicherheit: was geschützt ist und was nicht
+## Security: what is protected and what is not
 
-- **Token und LAN:** HTTP startet nur mit Token. Den Port nicht über Traefik nach außen geben.
-- **Socket-Proxy:** blockiert `exec`, `build`, Swarm, Secrets und System-Endpunkte. Für `read` den Wert `POST: 0` setzen, dann ist die API auch auf Proxy-Ebene schreibgeschützt.
-- **Grenze des Proxys:** Wer Container anlegen darf (`operate`/`admin` mit Compose), ist faktisch root auf der NAS. Ein Compose-File kann `/` mounten oder `privileged: true` setzen. `admin` heißt also „Claude darf alles“.
-- **Pfadschutz:** Lesen und Schreiben nur für `compose*.y(a)ml`/`docker-compose*.y(a)ml` unterhalb der Roots. `..` wird abgelehnt, Symlinks werden aufgelöst und geprüft. `.env` ist nicht lesbar.
-- **Grenze des Pfadschutzes:** Direkt in Compose-Dateien eingetragene Secrets sind über `compose_read_file` sichtbar. Secrets daher besser in `.env` auslagern.
-- **Selbstschutz:** `down`/`stop`/`restart`/`remove`/`force-recreate` auf compose-mcp selbst wird abgelehnt.
-- **Image-Builds:** `build:`-Projekte werden nicht unterstützt (`BUILD: 0`). Dafür ist ein vorgebautes Image nötig, z. B. aus ghcr.io.
+- **LAN only:** Requests from addresses outside `COMPOSE_MCP_ALLOWED_NETS` get a 403, before the token is checked. The port only listens on `BIND_IP`. Requests with an `Origin` header (browsers) are rejected.
+- **Token:** HTTP does not start without a token. Do not expose the port through a reverse proxy.
+- **Container:** runs as a regular user, without capabilities (`cap_drop: ALL`), with `no-new-privileges` and a read-only filesystem. The socket proxy sits in an internal network without internet access.
+- **Socket proxy:** blocks `exec`, `build`, swarm, secrets and system endpoints. For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
+- **Limit of the proxy:** Whoever may create containers (`operate`/`admin` with compose) is effectively root on the host. A compose file can mount `/` or set `privileged: true`. So `admin` means "Claude may do anything".
+- **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read.
+- **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`: `compose_env_keys` only shows the names.
+- **Environment:** docker-compose only gets the variables it needs (`PATH`, `HOME`, `DOCKER_*`, `TZ`), so a compose file cannot interpolate compose-mcp's own settings such as its token.
+- **Self-protection:** `down`/`stop`/`restart`/`remove`/`force-recreate` on compose-mcp itself is refused.
+- **Image builds:** projects with `build:` are not supported (`BUILD: 0`). Use a prebuilt image, e.g. from ghcr.io.
 
-## Entwicklung
+## Releases
+
+Bump the version in `Cargo.toml`, commit, then push a tag (or publish a GitHub release with that tag):
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.2.0`,
+`:0.2` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
+version in `Cargo.toml`, the build fails.
+
+## License
+
+[MIT](LICENSE)
+
+## Development
 
 ```bash
 cargo test && cargo clippy --all-targets

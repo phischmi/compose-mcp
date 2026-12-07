@@ -1,43 +1,54 @@
 # compose-mcp
 
-Schlanker MCP-Server in Rust, über den Claude Docker und Docker Compose auf einer Ugreen-NAS
-(UGOS, Intel N100, nur Docker) verwalten kann. Er läuft nur lokal im LAN und wird von Claude Code
-und Claude Desktop genutzt. Er läuft nicht über Traefik und ist von außen nicht erreichbar.
+A lean MCP server in Rust that lets Claude manage Docker and Docker Compose on a home server or NAS.
+The maintainer runs it on a Ugreen NAS (UGOS, Intel N100, Docker only). It only runs locally in the
+LAN and is used from Claude Code and Claude Desktop. It is not behind a reverse proxy and not
+reachable from outside. The repository is public (MIT license); images are built for amd64 and arm64.
 
-## Architektur
+## Architecture
 
-- `src/main.rs`: CLI-Modi (HTTP, `stdio`, `healthcheck`), Bearer-Auth-Middleware (axum), Streamable HTTP über `rmcp`
-- `src/config.rs`: Konfiguration per Env (`COMPOSE_MCP_*`) und die Stufen `read` < `operate` < `admin`
-- `src/server.rs`: alle Tools mit `#[tool_router]`, je Stufe ein eigener Router (`read_router`, `operate_router`, `admin_router`), Selbstschutz (`SelfInfo`)
-- `src/compose.rs`: Projekte finden (Compose-Labels plus Dateisystem-Scan der Roots), Pfad-Guard, Aufruf des gebündelten `docker-compose`-Binaries
-- `src/util.rs`: Kürzen von Ausgaben, Schwärzen von Env-Werten, Formatierung
+- `src/main.rs`: CLI modes (HTTP, `stdio`, `healthcheck`), network filter and bearer auth as axum middleware, Streamable HTTP via `rmcp` (stateless, JSON responses, `Origin` header rejected)
+- `src/config.rs`: configuration from env (`COMPOSE_MCP_*`), the tiers `read` < `operate` < `admin`, `IpNet` (CIDR without an extra crate)
+- `src/server.rs`: all tools with `#[tool_router]`, one router per tier (`read_router`, `operate_router`, `admin_router`), self-protection (`SelfInfo`)
+- `src/compose.rs`: project discovery (compose labels plus a filesystem scan of the roots; single projects are looked up by label filter first), path guard, running the bundled `docker-compose` binary
+- `src/files.rs`: granted extra files (`COMPOSE_MCP_READ_PATHS`/`COMPOSE_MCP_WRITE_PATHS`): path guard, secret-name denylist, listing
+- `src/util.rs`: output truncation, env value redaction, formatting
+- `Dockerfile`: native build stage, cross-compiles to musl with cargo-zigbuild (no QEMU), `FROM scratch` runtime
+- `.github/workflows/ci.yml`: fmt/clippy/test, then a multi-arch image to ghcr.io (tag `vX.Y.Z` → `:X.Y.Z`, `:X.Y`, `:latest`; `main` → `:main`)
 
-Bibliotheken: `rmcp` 3.12 (offizielles SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Es gibt keine C-Abhängigkeiten, deshalb lässt sich musl statisch bauen.
+Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. There are no C dependencies, so a static musl build works.
 
-## Designentscheidungen
+## Design decisions
 
-- Compose läuft über das offizielle `docker-compose`-Binary (aus `docker/compose-bin`) und nicht über eine Eigenimplementierung.
-- Der Stacks-Ordner wird **1:1 unter demselben Pfad** gemountet. Nur so stimmen `working_dir` aus den Labels und relative Bind-Mounts.
-- Der Zugriff auf die Docker-API läuft über `linuxserver/socket-proxy` (kein exec, kein build).
-- Compose-Dateien lassen sich nur lesen/schreiben, wenn sie `compose*`/`docker-compose*` heißen und unterhalb der Roots liegen. `..` und Symlinks nach außen werden abgelehnt, `.env` ist nie lesbar.
-- `compose_write_file` prüft die Datei vorher mit `compose config --quiet` und legt ein `.bak` an.
-- Down/Stop/Restart/Remove/Force-Recreate auf den eigenen Container oder Service werden abgelehnt.
-- Texte für den Nutzer (Fehlermeldungen, README) sind deutsch, Tool-Beschreibungen englisch.
+- Compose runs through the official `docker-compose` binary (from `docker/compose-bin`), not a reimplementation.
+- The stacks directory is mounted **1:1 under the same path**. Only then do `working_dir` from the labels and relative bind mounts match.
+- Docker API access goes through `linuxserver/socket-proxy` (no exec, no build).
+- Compose files can only be read/written if they are named `compose*`/`docker-compose*` and lie below the roots. `..` and symlinks pointing outside are rejected, `.env` is never readable.
+- `compose_write_file` validates with `compose config --quiet` first and keeps a `.bak`.
+- Extra files only through explicit grants. The most specific grant decides (a READ_PATHS file inside a WRITE_PATHS directory stays read-only; on a tie read-only wins). Secret-looking names (`.env*`, keys, `acme*.json`, htpasswd) are never accessible, also via symlinks. `file_write` refuses compose files, keeps a `.bak` and writes in place (keeps the inode for single-file bind mounts). File tools are only offered when grants exist; `file_write` only in the admin tier.
+- `compose_env_keys` shows `.env` variable names, never values.
+- docker-compose runs with a cleared environment (only `PATH`, `HOME`, `TZ`, `DOCKER_*`), so compose files cannot interpolate `COMPOSE_MCP_TOKEN`.
+- Down/stop/restart/remove/force-recreate on our own container or service are refused.
+- Service names starting with `-` are rejected (otherwise flags such as `--follow` could reach docker-compose as arguments).
+- HTTP only from `COMPOSE_MCP_ALLOWED_NETS` (default: private networks), checked before the token.
+- No web UI: settings stay env variables in `.env`. A UI would need its own sign-in and write access to the configuration, which adds attack surface.
+- Everything is in English: code comments, error and log messages, tool descriptions, README.
 
-## Stand
+## Status
 
-- Getestet gegen Docker Engine 29.9 und Compose v5.7, auch im Container: alle Tools, Pfadschutz, Selbstschutz, Healthcheck.
-- **Noch nicht getestet:** der eigentliche `docker build` (Dockerfile mit `rust:1-alpine` und `docker/compose-bin:v5.8.1`) und der Betrieb hinter dem Socket-Proxy. Beides ist der erste Schritt auf der NAS.
-- Nicht unterstützt: Projekte mit `build:` (dafür vorgebaute Images verwenden).
+- Tested against Docker Engine 29.9 and Compose v5.7: all tools, path guard, self-protection, healthcheck.
+- Image build (amd64 and arm64) and the full stack behind `linuxserver/socket-proxy` are tested (December 2026).
+  The proxy needs `ALLOW_LOGS: 1` (otherwise logs get a 403) and `DISABLE_IPV6: 1` (hosts without IPv6 in containers).
+- Still open: first run of the GitHub workflow and deployment on the NAS itself.
+- Not supported: projects with `build:` (use prebuilt images).
 
-## Mögliche nächste Schritte
+## Possible next steps
 
-- Build und Deployment auf der NAS verifizieren, Socket-Proxy-Rechte bei Bedarf nachziehen
-- GitHub Actions: Image für amd64 bauen und nach ghcr.io pushen
-- `compose_up`: Option `wait: false` für Einmal-Jobs, die sich beenden
-- ggf. `compose_exec` (dafür muss im Proxy `EXEC: 1` gesetzt sein, nur in der Stufe admin)
+- Verify the deployment on the NAS with the ghcr.io image
+- Verify the Traefik grants on the NAS
+- Maybe `compose_exec` (requires `EXEC: 1` in the proxy, admin tier only)
 
-## Befehle
+## Commands
 
 ```bash
 cargo test && cargo clippy --all-targets

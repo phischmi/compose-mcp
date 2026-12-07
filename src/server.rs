@@ -174,6 +174,10 @@ pub struct ComposeUpParams {
     /// Remove containers for services no longer in the compose file
     #[serde(default)]
     pub remove_orphans: bool,
+    /// Wait until services are running/healthy, up to 120s (default true).
+    /// Set false for one-shot jobs that exit on their own.
+    #[serde(default)]
+    pub wait: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -226,6 +230,18 @@ pub struct PruneParams {
 
 fn derr(e: bollard::errors::Error) -> String {
     format!("Docker-API: {e}")
+}
+
+/// Service-Namen werden als Argumente an docker-compose übergeben – Flags wie
+/// `--follow` oder `--force-recreate` dürfen so nicht hineinrutschen.
+fn check_services(services: &[String]) -> Result<(), String> {
+    match services
+        .iter()
+        .find(|s| s.trim().is_empty() || s.starts_with('-'))
+    {
+        Some(bad) => Err(format!("Ungültiger Service-Name '{bad}'")),
+        None => Ok(()),
+    }
 }
 
 fn parse_since(s: &str) -> Result<i32, String> {
@@ -633,6 +649,7 @@ impl ComposeMcp {
     /// Logs of all (or selected) services of a compose project.
     #[tool(annotations(read_only_hint = true))]
     async fn compose_logs(&self, Parameters(p): Parameters<ComposeLogsParams>) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         let mut args = vec![
             "logs".to_string(),
@@ -641,8 +658,7 @@ impl ComposeMcp {
             p.tail.unwrap_or(100).clamp(1, 2000).to_string(),
         ];
         if let Some(since) = p.since {
-            args.push("--since".into());
-            args.push(since);
+            args.push(format!("--since={since}"));
         }
         args.extend(p.services);
         let out = self.compose.run(&proj, &args).await?;
@@ -717,6 +733,7 @@ impl ComposeMcp {
         p: ProjectServices,
         protect_self: bool,
     ) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         if protect_self {
             self.guard_self_project(&proj, &p.services, &format!("compose {action}"))?;
@@ -800,6 +817,7 @@ impl ComposeMcp {
     /// `compose up -d` – create/update and start a project (or selected services).
     #[tool(annotations(destructive_hint = false))]
     async fn compose_up(&self, Parameters(p): Parameters<ComposeUpParams>) -> ToolResult {
+        check_services(&p.services)?;
         let proj = self.compose.managed_project(&p.project).await?;
         let pull = p.pull.as_deref().unwrap_or("missing");
         if !["always", "missing", "never"].contains(&pull) {
@@ -808,15 +826,10 @@ impl ComposeMcp {
         if p.force_recreate {
             self.guard_self_project(&proj, &p.services, "compose up --force-recreate")?;
         }
-        let mut args = vec![
-            "up".to_string(),
-            "-d".into(),
-            "--wait".into(),
-            "--wait-timeout".into(),
-            "120".into(),
-            "--pull".into(),
-            pull.into(),
-        ];
+        let mut args = vec!["up".to_string(), "-d".into(), "--pull".into(), pull.into()];
+        if p.wait.unwrap_or(true) {
+            args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
+        }
         if p.force_recreate {
             args.push("--force-recreate".into());
         }
@@ -1103,6 +1116,15 @@ mod tests {
             split_image("ghcr.io/o/app:1.2"),
             ("ghcr.io/o/app".into(), "1.2".into())
         );
+    }
+
+    #[test]
+    fn services() {
+        assert!(check_services(&[]).is_ok());
+        assert!(check_services(&["web".into(), "db-1".into()]).is_ok());
+        assert!(check_services(&["--follow".into()]).is_err());
+        assert!(check_services(&["-f".into()]).is_err());
+        assert!(check_services(&[" ".into()]).is_err());
     }
 
     #[test]

@@ -9,19 +9,24 @@ FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 
-# Abhängigkeiten separat cachen
+# Abhängigkeiten in einer eigenen Schicht cachen (Dummy-main)
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
  && cargo build --release --locked \
- && rm -rf src target/release/deps/compose-mcp* target/release/compose-mcp*
+ && rm -rf src target/release/deps/compose_mcp-* target/release/.fingerprint/compose-mcp-*
 
+# touch: COPY übernimmt die (ältere) mtime aus dem Checkout – ohne touch hielte cargo
+# den Dummy-Build für aktuell und würde ihn ausliefern.
 COPY src ./src
-RUN cargo build --release --locked \
+RUN touch src/main.rs \
+ && cargo build --release --locked \
  && mkdir -p /out/tmp && chmod 1777 /out/tmp \
  && cp target/release/compose-mcp /out/compose-mcp
 
 # ---- Runtime: nichts außer den zwei Binaries ----
 FROM scratch
+LABEL org.opencontainers.image.title="compose-mcp" \
+      org.opencontainers.image.description="Schlanker MCP-Server für Docker und Docker Compose"
 COPY --from=build /out/ /
 COPY --from=compose /docker-compose /usr/local/bin/docker-compose
 

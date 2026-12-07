@@ -10,12 +10,12 @@ mod config;
 mod server;
 mod util;
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use axum::{
     Router,
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -34,7 +34,7 @@ use rmcp::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::Config,
+    config::{Config, IpNet},
     server::{ComposeMcp, SelfInfo},
 };
 
@@ -83,8 +83,13 @@ async fn main() -> Result<()> {
     }
 
     let ct = CancellationToken::new();
+    // Zustandslos: jede Anfrage steht für sich. Kein Session-Speicher, und Clients
+    // verlieren nach einem Neustart von compose-mcp nicht ihre Verbindung.
+    // Origin-Prüfung: Anfragen aus Browsern (mit Origin-Header) werden abgelehnt.
     let mut http_cfg = StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(false)
         .with_json_response(true)
+        .enforce_origin_validation()
         .with_cancellation_token(ct.child_token());
     http_cfg = if cfg.allowed_hosts.is_empty() {
         http_cfg.disable_allowed_hosts()
@@ -99,23 +104,46 @@ async fn main() -> Result<()> {
     );
 
     let token: Arc<Option<String>> = Arc::new(cfg.token.clone());
+    let nets: Arc<Vec<IpNet>> = Arc::new(cfg.allowed_nets.clone());
     let app = Router::new()
         .nest_service("/mcp", mcp)
         .layer(middleware::from_fn_with_state(token, auth))
-        .route("/healthz", get(|| async { "ok" }));
+        .route("/healthz", get(|| async { "ok" }))
+        // Äußerste Schicht: fremde Netze sehen nicht einmal den Token-Check.
+        .layer(middleware::from_fn_with_state(nets, only_allowed_nets));
 
     let listener = tokio::net::TcpListener::bind(cfg.listen)
         .await
         .with_context(|| format!("Kann nicht auf {} lauschen", cfg.listen))?;
     tracing::info!("HTTP: http://{}/mcp", cfg.listen);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            ct.cancel();
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        ct.cancel();
+    })
+    .await?;
     Ok(())
+}
+
+/// Nur Clients aus erlaubten Netzen (Standard: LAN/privat) zulassen.
+/// Loopback ist immer erlaubt: Das ist der Container selbst (Healthcheck).
+async fn only_allowed_nets(
+    State(nets): State<Arc<Vec<IpNet>>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let ip = peer.ip().to_canonical();
+    if ip.is_loopback() || nets.iter().any(|n| n.contains(ip)) {
+        next.run(req).await
+    } else {
+        tracing::warn!(%peer, "Abgelehnt: Adresse nicht in COMPOSE_MCP_ALLOWED_NETS");
+        (StatusCode::FORBIDDEN, "forbidden").into_response()
+    }
 }
 
 /// Bearer-Token prüfen (konstante Laufzeit beim Vergleich).

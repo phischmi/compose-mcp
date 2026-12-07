@@ -15,8 +15,9 @@ pub fn truncate_tail(s: &str, max: usize) -> String {
     format!("[… {} Bytes gekürzt …]\n{cut}", s.len() - cut.len())
 }
 
+/// Kompaktes JSON: spart gegenüber pretty rund ein Drittel der Tokens.
 pub fn to_json<T: Serialize>(v: &T) -> Result<String, String> {
-    serde_json::to_string_pretty(v).map_err(|e| e.to_string())
+    serde_json::to_string(v).map_err(|e| e.to_string())
 }
 
 /// Ersetzt Werte in `KEY=VALUE`-Listen durch `***` (Container-Env).

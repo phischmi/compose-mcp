@@ -16,6 +16,7 @@ services:
       PING: 1
       EVENTS: 1
       DISTRIBUTION: 1
+      ALLOW_LOGS: 1
       # Schreibzugriffe (für COMPOSE_MCP_TIER=read auf 0 setzen)
       POST: 1
       ALLOW_START: 1
@@ -23,19 +24,23 @@ services:
       ALLOW_RESTARTS: 1
       EXEC: 0
       BUILD: 0
+      # Internes Netz ist IPv4; ohne das scheitert haproxy auf Hosts ohne IPv6 in Containern.
+      DISABLE_IPV6: 1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     read_only: true
     tmpfs:
       - /run
+    security_opt:
+      - no-new-privileges:true
     networks:
-      - compose-mcp
+      - docker-api
     restart: unless-stopped
 
   compose-mcp:
-    build: .
-    image: compose-mcp:latest
-    pull_policy: build
+    # Fertiges Image aus GitHub Actions. Selbst bauen (dauert auf dem N100 einige Minuten):
+    # die image-Zeile durch `build: .` ersetzen.
+    image: ghcr.io/phischmi/compose-mcp:latest
     container_name: compose-mcp
     depends_on:
       - socket-proxy
@@ -47,6 +52,8 @@ services:
       COMPOSE_MCP_TOKEN: ${COMPOSE_MCP_TOKEN:?COMPOSE_MCP_TOKEN in .env setzen}
       COMPOSE_MCP_TIER: ${COMPOSE_MCP_TIER:-operate}
       COMPOSE_MCP_COMPOSE_ROOTS: ${STACKS_DIR:?STACKS_DIR in .env setzen}
+      # Nur Clients aus diesen Netzen (Standard: alle privaten Netze, z. B. 192.168.0.0/16)
+      # COMPOSE_MCP_ALLOWED_NETS: 192.168.178.0/24
       # optional: nur diese Host-Header akzeptieren
       # COMPOSE_MCP_ALLOWED_HOSTS: 192.168.178.58:8765
     volumes:
@@ -54,13 +61,21 @@ services:
       # Bind-Mounts (./data) der verwalteten Projekte ins Leere.
       - ${STACKS_DIR}:${STACKS_DIR}
     ports:
-      - "8765:8765"
+      # Nur an der LAN-IP der NAS lauschen (BIND_IP in .env), nicht an VPN- oder anderen Interfaces.
+      - "${BIND_IP:-0.0.0.0}:8765:8765"
     read_only: true
     tmpfs:
       - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
-      - compose-mcp
+      - docker-api
+      - default
     restart: unless-stopped
 
 networks:
-  compose-mcp:
+  # Intern: Der Socket-Proxy ist nur für compose-mcp erreichbar und hat keinen Internetzugang.
+  docker-api:
+    internal: true

@@ -2,7 +2,7 @@
 //! das gebündelte `docker-compose`-Binary ausführen.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -97,30 +97,9 @@ impl Compose {
                 c.state,
                 Some(bollard::models::ContainerSummaryStateEnum::RUNNING)
             );
-            let entry = projects.entry(name.clone()).or_insert_with(|| {
-                let working_dir = labels
-                    .get(LABEL_WORKDIR)
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                let config_files = labels
-                    .get(LABEL_FILES)
-                    .map(|f| {
-                        f.split(',')
-                            .filter(|s| !s.is_empty())
-                            .map(PathBuf::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                ComposeProject {
-                    name: name.clone(),
-                    working_dir,
-                    config_files,
-                    managed: false,
-                    containers_running: 0,
-                    containers_total: 0,
-                    source: "labels".into(),
-                }
-            });
+            let entry = projects
+                .entry(name.clone())
+                .or_insert_with(|| project_from_labels(name, &labels));
             entry.containers_total += 1;
             if running {
                 entry.containers_running += 1;
@@ -171,20 +150,56 @@ impl Compose {
 
         let mut list: Vec<ComposeProject> = projects.into_values().collect();
         for p in &mut list {
-            p.managed = !p.working_dir.as_os_str().is_empty()
-                && self.is_within_roots(&p.working_dir)
-                && p.config_files.iter().all(|f| self.is_within_roots(f));
+            p.managed = self.is_managed(p);
         }
         Ok(list)
     }
 
+    fn is_managed(&self, p: &ComposeProject) -> bool {
+        !p.working_dir.as_os_str().is_empty()
+            && !p.config_files.is_empty()
+            && self.is_within_roots(&p.working_dir)
+            && p.config_files.iter().all(|f| self.is_within_roots(f))
+    }
+
+    /// Schneller Weg: Projekt nur über die Labels seiner Container finden (ein API-Aufruf,
+    /// kein Dateisystem-Scan). `None`, wenn es keine Container mit vollständigen Labels gibt.
+    async fn project_by_labels(&self, name: &str) -> Result<Option<ComposeProject>, String> {
+        let filters =
+            HashMap::from([("label".to_string(), vec![format!("{LABEL_PROJECT}={name}")])]);
+        let containers = self
+            .docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| format!("Docker-API: {e}"))?;
+        let Some(labels) = containers.iter().find_map(|c| c.labels.as_ref()) else {
+            return Ok(None);
+        };
+        let p = project_from_labels(name, labels);
+        let complete = !p.working_dir.as_os_str().is_empty() && !p.config_files.is_empty();
+        Ok(complete.then_some(p))
+    }
+
     /// Projekt per Name finden und prüfen, dass es gesteuert werden darf.
     pub async fn managed_project(&self, name: &str) -> Result<ComposeProject, String> {
-        let all = self.discover().await?;
-        let p = all.into_iter().find(|p| p.name == name).ok_or_else(|| {
-            format!("Compose-Projekt '{name}' nicht gefunden (compose_list_projects zeigt alle)")
-        })?;
-        if !p.managed {
+        let mut p = match self.project_by_labels(name).await? {
+            Some(p) => p,
+            None => self
+                .discover()
+                .await?
+                .into_iter()
+                .find(|p| p.name == name)
+                .ok_or_else(|| {
+                    format!(
+                        "Compose-Projekt '{name}' nicht gefunden (compose_list_projects zeigt alle)"
+                    )
+                })?,
+        };
+        if !self.is_managed(&p) {
             return Err(format!(
                 "Projekt '{name}' liegt außerhalb der erlaubten Compose-Roots ({}) oder die Dateien sind \
                  im Container nicht unter demselben Pfad gemountet ({})",
@@ -192,6 +207,7 @@ impl Compose {
                 p.working_dir.display()
             ));
         }
+        p.managed = true;
         Ok(p)
     }
 
@@ -327,6 +343,30 @@ impl Compose {
             return Err(format!("{} existiert nicht", path.display()));
         }
         Ok(path)
+    }
+}
+
+/// Projekt aus den Compose-Labels eines Containers (ohne Containerzähler).
+fn project_from_labels(name: &str, labels: &HashMap<String, String>) -> ComposeProject {
+    ComposeProject {
+        name: name.to_string(),
+        working_dir: labels
+            .get(LABEL_WORKDIR)
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        config_files: labels
+            .get(LABEL_FILES)
+            .map(|f| {
+                f.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        managed: false,
+        containers_running: 0,
+        containers_total: 0,
+        source: "labels".into(),
     }
 }
 

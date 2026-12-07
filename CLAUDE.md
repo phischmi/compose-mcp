@@ -25,7 +25,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Docker API access goes through `linuxserver/socket-proxy` (no exec, no build).
 - Compose files can only be read/written if they are named `compose*`/`docker-compose*` and lie below the roots. `..` and symlinks pointing outside are rejected, `.env` is never readable.
 - `compose_write_file` validates with `compose config --quiet` first and keeps a `.bak`.
-- Extra files only through explicit grants. Secret-looking names (`.env*`, keys, `acme*.json`, htpasswd) are never accessible, also via symlinks. `file_write` refuses compose files, keeps a `.bak` and writes in place (keeps the inode for single-file bind mounts). File tools are only offered when grants exist; `file_write` only in the admin tier.
+- Extra files only through explicit grants. The most specific grant decides (a READ_PATHS file inside a WRITE_PATHS directory stays read-only; on a tie read-only wins). Secret-looking names (`.env*`, keys, `acme*.json`, htpasswd) are never accessible, also via symlinks. `file_write` refuses compose files, keeps a `.bak` and writes in place (keeps the inode for single-file bind mounts). File tools are only offered when grants exist; `file_write` only in the admin tier.
 - `compose_env_keys` shows `.env` variable names, never values.
 - docker-compose runs with a cleared environment (only `PATH`, `HOME`, `TZ`, `DOCKER_*`), so compose files cannot interpolate `COMPOSE_MCP_TOKEN`.
 - Down/stop/restart/remove/force-recreate on our own container or service are refused.

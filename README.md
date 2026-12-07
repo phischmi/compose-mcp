@@ -52,6 +52,14 @@ READ_PATHS=/volume1/docker/traefik/traefik.yml   # read only
 WRITE_PATHS=/volume1/docker/traefik/dynamic      # read and write (admin tier)
 ```
 
+- The most specific grant wins: a file or subdirectory in `READ_PATHS` stays read-only inside a
+  directory in `WRITE_PATHS`. If the same path is in both lists, read-only wins.
+
+  ```bash
+  WRITE_PATHS=/volume1/docker/traefik/dynamic
+  READ_PATHS=/volume1/docker/traefik/traefik.yml:/volume1/docker/traefik/dynamic/tls.yml
+  ```
+
 - The paths must be visible in the container under the same path: below `STACKS_DIR`, or add a
   1:1 volume in `compose.yaml`. The files must be writable for `PUID`/`PGID`.
 - Env files, private keys (`*.key`, `*.pem`, …), `acme*.json` and htpasswd files are never

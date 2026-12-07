@@ -65,16 +65,20 @@ impl Files {
         self.grants.iter().any(|g| g.writable)
     }
 
-    /// Does a grant cover this canonical path (for writing: a writable grant)?
-    fn covered(&self, canon: &Path, write: bool) -> bool {
-        self.grants.iter().any(|g| {
-            (!write || g.writable)
-                && if g.dir {
+    /// The grant that decides about a canonical path: the most specific one covering it.
+    /// So a file or subdirectory in READ_PATHS stays read-only inside a directory in
+    /// WRITE_PATHS. If the same path is in both lists, read-only wins.
+    fn grant_for(&self, canon: &Path) -> Option<&Grant> {
+        self.grants
+            .iter()
+            .filter(|g| {
+                if g.dir {
                     canon.starts_with(&g.path)
                 } else {
                     canon == g.path
                 }
-        })
+            })
+            .max_by_key(|g| (g.path.components().count(), !g.writable))
     }
 
     /// Resolve an absolute path inside a grant. Reading needs an existing regular file.
@@ -114,16 +118,18 @@ impl Files {
             if let Some(target) = canon.file_name().and_then(|n| n.to_str()) {
                 check_name(target, write)?;
             }
-            if !self.covered(&canon, write) {
-                return Err(not_granted());
-            }
-            return Ok(canon);
+            return match self.grant_for(&canon) {
+                Some(g) if write && !g.writable => Err(read_only(raw)),
+                Some(_) => Ok(canon),
+                None => Err(not_granted()),
+            };
         }
         if !write {
             return Err(format!("{} does not exist", raw.display()));
         }
 
-        // New file: the nearest existing ancestor must lie in a writable directory grant.
+        // New file: the grant deciding about the nearest existing ancestor must be a
+        // writable directory grant.
         let mut existing = raw.parent().ok_or("Path has no parent directory")?;
         while !existing.exists() {
             existing = existing
@@ -131,12 +137,10 @@ impl Files {
                 .ok_or("No existing parent directory found")?;
         }
         let canon = std::fs::canonicalize(existing).map_err(|e| e.to_string())?;
-        let in_dir_grant = self
-            .grants
-            .iter()
-            .any(|g| g.writable && g.dir && canon.starts_with(&g.path));
-        if !in_dir_grant {
-            return Err(not_granted());
+        match self.grant_for(&canon) {
+            Some(g) if g.writable && g.dir => {}
+            Some(g) if !g.writable => return Err(read_only(raw)),
+            _ => return Err(not_granted()),
         }
         Ok(raw.to_path_buf())
     }
@@ -155,6 +159,11 @@ impl Files {
                         size: meta.len(),
                     });
                 }
+                // Each file is listed under the grant that decides about it.
+                files.retain(|f| {
+                    std::fs::canonicalize(&f.path)
+                        .is_ok_and(|c| self.grant_for(&c).is_some_and(|d| std::ptr::eq(d, g)))
+                });
                 let truncated = files.len() > LIST_MAX_FILES;
                 files.truncate(LIST_MAX_FILES);
                 ListedGrant {
@@ -166,6 +175,13 @@ impl Files {
             })
             .collect()
     }
+}
+
+fn read_only(path: &Path) -> String {
+    format!(
+        "{} is read-only (covered by a READ_PATHS grant, or the tier is below admin)",
+        path.display()
+    )
 }
 
 fn check_name(name: &str, write: bool) -> Result<(), String> {
@@ -308,6 +324,70 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["traefik.yml", "dyn/a.yml", "dyn/sub/b.yml"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn most_specific_grant_wins() {
+        let base = std::env::temp_dir().join(format!("compose-mcp-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("dyn/locked")).unwrap();
+        for f in ["dyn/a.yml", "dyn/fixed.yml", "dyn/locked/b.yml"] {
+            std::fs::write(base.join(f), "x: 1\n").unwrap();
+        }
+        let base = std::fs::canonicalize(&base).unwrap();
+        let grant = |p: &str, dir: bool, writable: bool| Grant {
+            path: base.join(p),
+            dir,
+            writable,
+        };
+        let files = Files::new(vec![
+            grant("dyn", true, true),
+            grant("dyn/fixed.yml", false, false),
+            grant("dyn/locked", true, false),
+        ]);
+        let p = |s: &str| base.join(s).to_string_lossy().into_owned();
+
+        assert!(files.resolve(&p("dyn/a.yml"), true).is_ok());
+        assert!(files.resolve(&p("dyn/new.yml"), true).is_ok());
+        assert!(files.resolve(&p("dyn/fixed.yml"), false).is_ok());
+        assert!(files.resolve(&p("dyn/fixed.yml"), true).is_err());
+        assert!(files.resolve(&p("dyn/locked/b.yml"), false).is_ok());
+        assert!(files.resolve(&p("dyn/locked/b.yml"), true).is_err());
+        assert!(files.resolve(&p("dyn/locked/new.yml"), true).is_err());
+        assert!(files.resolve(&p("dyn/locked/sub/new.yml"), true).is_err());
+
+        // Same path in both lists: read-only wins.
+        let both = Files::new(vec![grant("dyn", true, true), grant("dyn", true, false)]);
+        assert!(both.resolve(&p("dyn/a.yml"), true).is_err());
+
+        // Every file appears once, under the grant that decides about it.
+        let listed: Vec<(bool, Vec<String>)> = files
+            .list()
+            .into_iter()
+            .map(|g| {
+                let names = g
+                    .files
+                    .iter()
+                    .map(|f| {
+                        f.path
+                            .strip_prefix(&base)
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                (g.writable, names)
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (true, vec!["dyn/a.yml".to_string()]),
+                (false, vec!["dyn/fixed.yml".to_string()]),
+                (false, vec!["dyn/locked/b.yml".to_string()]),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

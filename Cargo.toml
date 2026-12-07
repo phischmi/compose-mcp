@@ -2,6 +2,9 @@
 name = "compose-mcp"
 version = "0.1.0"
 edition = "2024"
+description = "Lean MCP server for Docker and Docker Compose"
+license = "MIT"
+repository = "https://github.com/phischmi/compose-mcp"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -1,6 +1,6 @@
 use std::{
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -92,6 +92,8 @@ pub struct Config {
     pub allowed_nets: Vec<IpNet>,
     /// Directories that may contain compose projects (mounted 1:1 from the host).
     pub compose_roots: Vec<PathBuf>,
+    /// Extra files and directories the user granted explicitly.
+    pub grants: Vec<Grant>,
     pub compose_bin: String,
     pub compose_timeout: Duration,
     pub max_output_bytes: usize,
@@ -99,6 +101,35 @@ pub struct Config {
 
 fn env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `:`-separated absolute paths, canonicalized. Missing paths are skipped with a warning.
+fn path_list(key: &str) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for raw in env(key).unwrap_or_default().split(':').map(str::trim) {
+        if raw.is_empty() {
+            continue;
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            bail!("{key}: '{raw}' is not an absolute path");
+        }
+        match std::fs::canonicalize(path) {
+            Ok(p) => out.push(p),
+            Err(e) => tracing::warn!("{key}: {raw} not available: {e}"),
+        }
+    }
+    Ok(out)
+}
+
+/// A file or directory granted via COMPOSE_MCP_READ_PATHS / COMPOSE_MCP_WRITE_PATHS.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Grant {
+    /// Canonical path
+    pub path: PathBuf,
+    /// Directory: everything below it is covered
+    pub dir: bool,
+    pub writable: bool,
 }
 
 impl Config {
@@ -155,26 +186,24 @@ impl Config {
             bail!("COMPOSE_MCP_ALLOWED_NETS contains no network");
         }
 
-        let compose_roots: Vec<PathBuf> = env("COMPOSE_MCP_COMPOSE_ROOTS")
-            .map(|v| {
-                v.split(':')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut canonical_roots = Vec::new();
-        for root in compose_roots {
-            if !root.is_absolute() {
-                bail!(
-                    "COMPOSE_MCP_COMPOSE_ROOTS: '{}' is not an absolute path",
-                    root.display()
-                );
-            }
-            match std::fs::canonicalize(&root) {
-                Ok(p) => canonical_roots.push(p),
-                Err(e) => tracing::warn!("Compose root {} not available: {e}", root.display()),
+        let compose_roots = path_list("COMPOSE_MCP_COMPOSE_ROOTS")?;
+
+        // Extra files/directories (e.g. a Traefik configuration). Write grants are
+        // only writable in the admin tier, below that they are read-only.
+        let mut grants = Vec::new();
+        for (key, writable) in [
+            ("COMPOSE_MCP_READ_PATHS", false),
+            ("COMPOSE_MCP_WRITE_PATHS", tier >= Tier::Admin),
+        ] {
+            for path in path_list(key)? {
+                if path == Path::new("/") {
+                    bail!("{key}: granting / is not allowed");
+                }
+                grants.push(Grant {
+                    dir: path.is_dir(),
+                    path,
+                    writable,
+                });
             }
         }
 
@@ -198,7 +227,8 @@ impl Config {
             token,
             allowed_hosts,
             allowed_nets,
-            compose_roots: canonical_roots,
+            compose_roots,
+            grants,
             compose_bin: env("COMPOSE_MCP_COMPOSE_BIN").unwrap_or_else(|| "docker-compose".into()),
             compose_timeout,
             max_output_bytes,

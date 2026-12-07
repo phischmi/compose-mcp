@@ -48,7 +48,8 @@ RUN mkdir -p /rootfs/tmp && chmod 1777 /rootfs/tmp
 # the stacks directory (`user:` in compose.yaml).
 FROM scratch
 LABEL org.opencontainers.image.title="compose-mcp" \
-      org.opencontainers.image.description="Lean MCP server for Docker and Docker Compose"
+      org.opencontainers.image.description="Lean MCP server for Docker and Docker Compose" \
+      org.opencontainers.image.licenses="MIT"
 
 COPY --from=builder /rootfs/ /
 COPY --from=builder /compose-mcp /compose-mcp

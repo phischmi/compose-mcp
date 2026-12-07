@@ -58,6 +58,9 @@ services:
       COMPOSE_MCP_TOKEN: ${COMPOSE_MCP_TOKEN:?set COMPOSE_MCP_TOKEN in .env}
       COMPOSE_MCP_TIER: ${COMPOSE_MCP_TIER:-operate}
       COMPOSE_MCP_COMPOSE_ROOTS: ${STACKS_DIR:?set STACKS_DIR in .env}
+      # Extra files/directories Claude may read, or also write (admin tier), see .env.example
+      COMPOSE_MCP_READ_PATHS: ${READ_PATHS:-}
+      COMPOSE_MCP_WRITE_PATHS: ${WRITE_PATHS:-}
       # Only clients from these networks (default: all private networks, e.g. 192.168.0.0/16)
       # COMPOSE_MCP_ALLOWED_NETS: 192.168.1.0/24
       # Optional: only accept these Host headers
@@ -66,6 +69,8 @@ services:
       # IMPORTANT: mount 1:1 under the same path, otherwise relative
       # bind mounts (./data) of the managed projects point nowhere.
       - ${STACKS_DIR}:${STACKS_DIR}
+      # Granted paths outside STACKS_DIR must be mounted the same way, e.g.:
+      # - /volume1/traefik:/volume1/traefik
     ports:
       # Only listen on the host's LAN IP (BIND_IP in .env), not on VPN or other interfaces.
       - "${BIND_IP:-0.0.0.0}:8765:8765"

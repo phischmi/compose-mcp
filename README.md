@@ -7,14 +7,15 @@ Made to run locally on a home server or NAS and to be used from Claude Code and 
 - **Transport:** Streamable HTTP (`/mcp`, stateless) with a bearer token, LAN only; stdio as an alternative
 - **Compose:** full support through the bundled official `docker-compose`
 - **Guarded:** permission tiers, socket proxy, path guard, protection against shutting itself down
+- **Extra files:** grant single files or directories, e.g. your Traefik configuration
 
 ## Tools
 
 | Tier | Tools |
 |---|---|
-| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file` |
+| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss); with granted paths: `file_list`, `file_read` |
 | `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull` |
-| `admin` | + `compose_write_file` (validated with `compose config`, keeps a `.bak`, can deploy right away), `container_remove`, `image_remove`, `image_prune`, `compose_down` with `remove_volumes` |
+| `admin` | + `compose_write_file` (validated with `compose config`, keeps a `.bak`, can deploy right away), `container_remove`, `image_remove`, `image_prune`, `compose_down` with `remove_volumes`; with write grants: `file_write` (keeps a `.bak`) |
 
 Each tier includes the ones before it. Tools of higher tiers are not offered at all.
 
@@ -40,6 +41,27 @@ To build the image yourself, replace the `image:` line in `compose.yaml` with `b
 **Mount paths 1:1:** `STACKS_DIR` is mounted into the container under the same path as on the host.
 Only then do `working_dir` from the compose labels and relative bind mounts (`./data`) of the managed
 projects match. Projects outside `STACKS_DIR` are listed (`managed: false`) but cannot be controlled.
+
+## Granting extra files (e.g. Traefik)
+
+Besides compose files, Claude can read and write files you grant explicitly. Set them in `.env`,
+several separated by `:`. A directory covers everything below it.
+
+```bash
+READ_PATHS=/volume1/docker/traefik/traefik.yml   # read only
+WRITE_PATHS=/volume1/docker/traefik/dynamic      # read and write (admin tier)
+```
+
+- The paths must be visible in the container under the same path: below `STACKS_DIR`, or add a
+  1:1 volume in `compose.yaml`. The files must be writable for `PUID`/`PGID`.
+- Env files, private keys (`*.key`, `*.pem`, …), `acme*.json` and htpasswd files are never
+  accessible, not even inside a granted directory or through a symlink.
+- Compose files cannot be written this way; `compose_write_file` validates them.
+- Files are written in place, so a file bind-mounted on its own (e.g. `traefik.yml`) stays in sync
+  with the container that uses it.
+- Traefik reloads its dynamic configuration by itself, but only for files directly in the watched
+  directory. Changes to the static configuration need a restart of the Traefik container.
+- Secrets written directly into granted files (e.g. inline basic auth users) are readable.
 
 ## Connecting clients
 
@@ -74,6 +96,8 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 | `COMPOSE_MCP_TIER` | `operate` | `read`, `operate` or `admin` |
 | `COMPOSE_MCP_TOKEN` / `COMPOSE_MCP_TOKEN_FILE` | – | Required for HTTP (≥ 24 characters) |
 | `COMPOSE_MCP_COMPOSE_ROOTS` | – | Allowed project directories, several separated by `:` |
+| `COMPOSE_MCP_READ_PATHS` | – | Extra files/directories readable by Claude, separated by `:` (`READ_PATHS` in `.env`) |
+| `COMPOSE_MCP_WRITE_PATHS` | – | Extra files/directories also writable in the admin tier (`WRITE_PATHS` in `.env`) |
 | `COMPOSE_MCP_LISTEN` | `0.0.0.0:8765` | Address and port |
 | `COMPOSE_MCP_ALLOWED_NETS` | private networks | Comma-separated client networks (CIDR), e.g. `192.168.1.0/24`. Default: `10/8`, `172.16/12`, `192.168/16`, link-local, IPv6 ULA. Loopback is always allowed. Add VPNs such as Tailscale (`100.64.0.0/10`) if needed. Rejected addresses are logged |
 | `COMPOSE_MCP_ALLOWED_HOSTS` | empty (off) | Comma-separated allowed `Host` headers |
@@ -90,7 +114,8 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 - **Socket proxy:** blocks `exec`, `build`, swarm, secrets and system endpoints. For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
 - **Limit of the proxy:** Whoever may create containers (`operate`/`admin` with compose) is effectively root on the host. A compose file can mount `/` or set `privileged: true`. So `admin` means "Claude may do anything".
 - **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read.
-- **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`.
+- **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`: `compose_env_keys` only shows the names.
+- **Environment:** docker-compose only gets the variables it needs (`PATH`, `HOME`, `DOCKER_*`, `TZ`), so a compose file cannot interpolate compose-mcp's own settings such as its token.
 - **Self-protection:** `down`/`stop`/`restart`/`remove`/`force-recreate` on compose-mcp itself is refused.
 - **Image builds:** projects with `build:` are not supported (`BUILD: 0`). Use a prebuilt image, e.g. from ghcr.io.
 
@@ -105,6 +130,10 @@ git tag v0.2.0 && git push origin v0.2.0
 The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.2.0`,
 `:0.2` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
 version in `Cargo.toml`, the build fails.
+
+## License
+
+[MIT](LICENSE)
 
 ## Development
 

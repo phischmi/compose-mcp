@@ -7,6 +7,7 @@
 
 mod compose;
 mod config;
+mod files;
 mod server;
 mod util;
 

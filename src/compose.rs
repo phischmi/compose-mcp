@@ -2,7 +2,7 @@
 //! run the bundled `docker-compose` binary.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -25,6 +25,17 @@ pub fn is_compose_filename(name: &str) -> bool {
     let ext_ok = lower.ends_with(".yaml") || lower.ends_with(".yml");
     stem_ok && ext_ok && !lower.contains('/')
 }
+
+/// Environment variables of compose-mcp that docker-compose gets to see.
+const PASSED_ENV: [&str; 7] = [
+    "PATH",
+    "HOME",
+    "TZ",
+    "DOCKER_HOST",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+];
 
 const DEFAULT_FILES: [&str; 4] = [
     "compose.yaml",
@@ -246,6 +257,14 @@ impl Compose {
     }
 
     async fn exec(&self, mut cmd: Command) -> Result<RunOutput, String> {
+        // Only pass on what docker-compose needs: compose files must not be able to
+        // interpolate compose-mcp's own settings such as ${COMPOSE_MCP_TOKEN}.
+        cmd.env_clear();
+        for key in PASSED_ENV {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -279,6 +298,39 @@ impl Compose {
             exit_code: out.status.code(),
             output: truncate_tail(&text, self.cfg.max_output_bytes),
         })
+    }
+
+    /// Names in the project's `.env` (never the values) and the variables its compose
+    /// files need but `.env` does not define.
+    pub async fn env_overview(&self, project: &ComposeProject) -> Result<EnvOverview, String> {
+        let env_path = project.working_dir.join(".env");
+        let mut ov = EnvOverview {
+            file: env_path.clone(),
+            exists: env_path.is_file(),
+            ..Default::default()
+        };
+        if ov.exists {
+            if !self.is_within_roots(&env_path) {
+                return Err(".env is a symlink pointing outside the compose roots".into());
+            }
+            let content = tokio::fs::read_to_string(&env_path)
+                .await
+                .map_err(|e| format!("{}: {e}", env_path.display()))?;
+            (ov.defined, ov.empty) = env_file_keys(&content);
+        }
+        let mut needed = BTreeSet::new();
+        for f in &project.config_files {
+            let f = self.resolve_compose_file(&f.to_string_lossy(), false)?;
+            let content = tokio::fs::read_to_string(&f)
+                .await
+                .map_err(|e| format!("{}: {e}", f.display()))?;
+            needed.extend(vars_without_default(&content));
+        }
+        ov.missing = needed
+            .into_iter()
+            .filter(|v| !ov.defined.contains(v))
+            .collect();
+        Ok(ov)
     }
 
     /// Resolve and guard the path of a compose file (absolute, or relative to the first root).
@@ -371,6 +423,82 @@ fn project_from_labels(name: &str, labels: &HashMap<String, String>) -> ComposeP
     }
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct EnvOverview {
+    pub file: PathBuf,
+    pub exists: bool,
+    /// Variable names defined in `.env`
+    pub defined: Vec<String>,
+    /// Defined, but with an empty value
+    pub empty: Vec<String>,
+    /// Used in the compose files without a default, but not defined in `.env`
+    pub missing: Vec<String>,
+}
+
+/// Variable names of an env file and those of them with an empty value.
+fn env_file_keys(content: &str) -> (Vec<String>, Vec<String>) {
+    let (mut defined, mut empty) = (Vec::new(), Vec::new());
+    for line in content.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() || value.starts_with('#') || value == "\"\"" || value == "''" {
+            empty.push(key.to_string());
+        }
+        defined.push(key.to_string());
+    }
+    (defined, empty)
+}
+
+/// Variables a compose file interpolates without a default (`${A}`, `$A`, `${A:?err}`;
+/// not `${A:-x}`, `${A-x}`, `${A:+x}`, `$$A`). Comment lines are skipped.
+fn vars_without_default(content: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in content.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            if b.get(i + 1) == Some(&b'$') {
+                i += 2;
+                continue;
+            }
+            let braced = b.get(i + 1) == Some(&b'{');
+            let start = i + 1 + usize::from(braced);
+            let mut end = start;
+            while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                end += 1;
+            }
+            if end > start && !b[start].is_ascii_digit() {
+                let rest = &line[end..];
+                let has_default =
+                    braced && [":-", "-", ":+", "+"].iter().any(|op| rest.starts_with(op));
+                if !has_default {
+                    out.insert(line[start..end].to_string());
+                }
+            }
+            i = end.max(i + 1);
+        }
+    }
+    out
+}
+
 pub fn fmt_roots(roots: &[PathBuf]) -> String {
     if roots.is_empty() {
         return "none configured".into();
@@ -449,6 +577,26 @@ mod tests {
         assert!(!is_compose_filename(".env"));
         assert!(!is_compose_filename("compose.json"));
         assert!(!is_compose_filename("evil.yaml"));
+    }
+
+    #[test]
+    fn env_keys() {
+        let (defined, empty) =
+            env_file_keys("# comment\nA=1\nexport B=\"x\"\nC=\nD=''\n\nnot a line\nE = 2 # c\n");
+        assert_eq!(defined, ["A", "B", "C", "D", "E"]);
+        assert_eq!(empty, ["C", "D"]);
+    }
+
+    #[test]
+    fn needed_vars() {
+        let v = vars_without_default(
+            "image: app:${TAG}\n\
+             # ${COMMENTED}\n\
+             x: ${HOST:-localhost} ${PORT-80} ${OPT:+y} $$ESCAPED $PLAIN ${REQ:?missing}\n\
+             y: $1 ${_UNDER}",
+        );
+        let v: Vec<&str> = v.iter().map(String::as_str).collect();
+        assert_eq!(v, ["PLAIN", "REQ", "TAG", "_UNDER"]);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::{
     compose::{Compose, ComposeProject, RunOutput, fmt_roots},
     config::{Config, Tier},
+    files::Files,
     util::{drop_keys, human_bytes, redact_env_list, short_id, to_json, truncate_tail},
 };
 
@@ -70,6 +71,7 @@ impl SelfInfo {
 pub struct ComposeMcp {
     docker: Arc<Docker>,
     compose: Compose,
+    files: Arc<Files>,
     cfg: Arc<Config>,
     me: Arc<SelfInfo>,
     tool_router: ToolRouter<Self>,
@@ -202,6 +204,21 @@ pub struct ComposeWriteParams {
     /// Run `compose up -d` for the project afterwards (default false)
     #[serde(default)]
     pub deploy: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileRef {
+    /// Absolute path of a granted file (see file_list)
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FileWriteParams {
+    /// Absolute path inside a writable grant (see file_list). New files and missing
+    /// directories may be created inside a granted directory.
+    pub path: String,
+    /// Complete new file content
+    pub content: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -367,6 +384,7 @@ impl ComposeMcp {
                 "version": env!("CARGO_PKG_VERSION"),
                 "tier": self.cfg.tier.as_str(),
                 "compose_roots": self.compose.roots(),
+                "granted_paths": self.files.grants(),
                 "own_container": self.me.container_name,
                 "own_project": self.me.project,
             }
@@ -688,6 +706,90 @@ impl ComposeMcp {
             out.push_str(&format!("# ===== {} =====\n{content}\n", f.display()));
         }
         Ok(truncate_tail(&out, self.cfg.max_output_bytes))
+    }
+
+    /// Variable names defined in a project's .env file (values are never shown), which of them
+    /// are empty, and which variables the compose files use without a default but .env lacks.
+    #[tool(annotations(read_only_hint = true))]
+    async fn compose_env_keys(&self, Parameters(p): Parameters<ProjectRef>) -> ToolResult {
+        let proj = self.compose.managed_project(&p.project).await?;
+        to_json(&self.compose.env_overview(&proj).await?)
+    }
+}
+
+// ---------- Tools: granted files ----------
+
+#[tool_router(router = files_read_router)]
+impl ComposeMcp {
+    /// List the extra files and directories the user granted (e.g. a Traefik configuration),
+    /// with the files in them and whether they are writable. Secret files are never listed.
+    #[tool(annotations(read_only_hint = true))]
+    async fn file_list(&self) -> ToolResult {
+        let files = self.files.clone();
+        let list = tokio::task::spawn_blocking(move || files.list())
+            .await
+            .map_err(|e| e.to_string())?;
+        to_json(&list)
+    }
+
+    /// Read a granted file (absolute path, see file_list). Text files only.
+    #[tool(annotations(read_only_hint = true))]
+    async fn file_read(&self, Parameters(p): Parameters<FileRef>) -> ToolResult {
+        let path = self.files.resolve(&p.path, false)?;
+        let size = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| e.to_string())?
+            .len();
+        if size > self.cfg.max_output_bytes as u64 {
+            return Err(format!(
+                "{} is too large ({}, limit COMPOSE_MCP_MAX_OUTPUT_BYTES)",
+                path.display(),
+                human_bytes(size)
+            ));
+        }
+        let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+        String::from_utf8(bytes).map_err(|_| format!("{} is not a text file", path.display()))
+    }
+}
+
+#[tool_router(router = files_write_router)]
+impl ComposeMcp {
+    /// Create or overwrite a file inside a writable grant (absolute path, see file_list).
+    /// The previous version is kept as <file>.bak. The content is not validated, so read the
+    /// file first and keep its format. Traefik reloads files placed directly in its watched
+    /// directory by itself (not in subdirectories); other services, and Traefik's static
+    /// configuration, need container_restart to pick up the change.
+    #[tool(annotations(destructive_hint = true))]
+    async fn file_write(&self, Parameters(p): Parameters<FileWriteParams>) -> ToolResult {
+        let mut path = self.files.resolve(&p.path, true)?;
+        let existed = path.exists();
+        if !existed {
+            let dir = path.parent().ok_or("Path has no directory")?;
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| e.to_string())?;
+            // Check again now that the directories exist (rules out symlink tricks).
+            path = self.files.resolve(&p.path, true)?;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if existed {
+            tokio::fs::copy(&path, path.with_file_name(format!("{name}.bak")))
+                .await
+                .map_err(|e| format!("Backup failed: {e}"))?;
+        }
+        // Written in place, not via rename: a file bind-mounted on its own into another
+        // container (e.g. traefik.yml) keeps its inode, so the container sees the change.
+        tokio::fs::write(&path, &p.content)
+            .await
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(if existed {
+            format!("✔ {} updated (backup: {name}.bak)", path.display())
+        } else {
+            format!("✔ {} created", path.display())
+        })
     }
 }
 
@@ -1059,15 +1161,23 @@ impl ComposeMcp {
 
 impl ComposeMcp {
     pub fn new(cfg: Arc<Config>, docker: Arc<Docker>, me: Arc<SelfInfo>) -> Self {
+        let files = Arc::new(Files::new(cfg.grants.clone()));
         let mut router = Self::read_router();
+        if !files.grants().is_empty() {
+            router += Self::files_read_router();
+        }
         if cfg.tier >= Tier::Operate {
             router += Self::operate_router();
         }
         if cfg.tier >= Tier::Admin {
             router += Self::admin_router();
+            if files.any_writable() {
+                router += Self::files_write_router();
+            }
         }
         Self {
             compose: Compose::new(cfg.clone(), docker.clone()),
+            files,
             docker,
             cfg,
             me,
@@ -1089,12 +1199,19 @@ impl ServerHandler for ComposeMcp {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(format!(
-                "Manages Docker and Docker Compose on a home NAS. Tier: {}. Compose roots: {}. \
+                "Manages Docker and Docker Compose on a home server. Tier: {}. Compose roots: {}. \
                  Prefer compose_* tools for containers that belong to a compose project. \
                  Before changing a compose file, read it with compose_read_file. \
-                 Keep log output small with tail/since/grep.",
+                 compose_env_keys shows which .env variables exist (names only). \
+                 Keep log output small with tail/since/grep.{}",
                 self.cfg.tier.as_str(),
-                fmt_roots(self.compose.roots())
+                fmt_roots(self.compose.roots()),
+                if self.files.grants().is_empty() {
+                    ""
+                } else {
+                    " The user granted extra files (e.g. a reverse proxy configuration): \
+                     file_list shows them; read a file before changing it."
+                }
             ))
     }
 }

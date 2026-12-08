@@ -1,21 +1,31 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
+use axum::{extract::ConnectInfo, http::request::Parts};
 use bollard::{
     Docker,
     container::LogOutput,
-    models::ContainerStatsResponse,
+    models::{ContainerInspectResponse, ContainerStatsResponse, EventMessage},
     query_parameters::{
-        CreateImageOptions, ListContainersOptions, ListImagesOptions, ListNetworksOptions,
-        ListVolumesOptions, LogsOptions, PruneImagesOptions, RemoveContainerOptions,
-        RemoveImageOptions, RestartContainerOptions, StartContainerOptions, StatsOptions,
-        StopContainerOptions,
+        CreateImageOptions, DataUsageOptions, EventsOptions, ListContainersOptions,
+        ListImagesOptions, ListNetworksOptions, ListVolumesOptions, LogsOptions,
+        PruneContainersOptions, PruneImagesOptions, PruneNetworksOptions, PruneVolumesOptions,
+        RemoveContainerOptions, RemoveImageOptions, RestartContainerOptions, StartContainerOptions,
+        StatsOptions, StopContainerOptions,
     },
 };
 use futures::{StreamExt, TryStreamExt, future::join_all};
 use rmcp::{
-    ServerHandler,
-    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{Implementation, ServerCapabilities, ServerConfig},
+    ErrorData, RoleServer, ServerHandler,
+    handler::server::{
+        router::{prompt::PromptRouter, tool::ToolRouter},
+        tool::ToolCallContext,
+        wrapper::Parameters,
+    },
+    model::{
+        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+    },
+    prompt_handler,
+    service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use schemars::JsonSchema;
@@ -23,10 +33,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    compose::{Compose, ComposeProject, RunOutput, fmt_roots},
+    audit,
+    compose::{Compose, ComposeProject, RunOutput, fmt_roots, random_secret},
     config::{Config, Tier},
     files::Files,
-    util::{drop_keys, human_bytes, redact_env_list, short_id, to_json, truncate_tail},
+    ports,
+    util::{
+        drop_keys, fmt_unix_utc, human_bytes, line_diff, now_unix, parse_rfc3339, redact_env_list,
+        short_id, to_json, truncate_tail,
+    },
 };
 
 type ToolResult = Result<String, String>;
@@ -72,9 +87,10 @@ pub struct ComposeMcp {
     docker: Arc<Docker>,
     compose: Compose,
     files: Arc<Files>,
-    cfg: Arc<Config>,
+    pub(crate) cfg: Arc<Config>,
     me: Arc<SelfInfo>,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
 }
 
 // ---------- Parameter ----------
@@ -243,6 +259,56 @@ pub struct PruneParams {
     pub all_unused: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EventsParams {
+    /// Time window back from now: "30m", "6h", "1d" (default "24h") or a unix timestamp
+    #[serde(default)]
+    pub since: Option<String>,
+    /// Only this compose project
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Only this container (name or ID)
+    #[serde(default)]
+    pub container: Option<String>,
+    /// Show every event (images, networks, volumes, health-check execs), not just container
+    /// lifecycle (default false)
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EnvSetParams {
+    /// Compose project name (its compose file must exist; write it first)
+    pub project: String,
+    /// Variable name, e.g. "DB_PASSWORD"
+    pub key: String,
+    /// Value to set (single line). Leave out and set generate=true for secrets.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Generate a random alphanumeric secret instead of passing a value. It is written to
+    /// .env only and never shown, not even to you.
+    #[serde(default)]
+    pub generate: bool,
+    /// Length of a generated secret (default 32, 16–128)
+    #[serde(default)]
+    pub length: Option<u32>,
+    /// Replace an existing value (default false). Careful with passwords a service already
+    /// initialized its data with: changing them in .env alone locks the service out.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DockerPruneParams {
+    /// "containers" (all stopped containers), "networks" (unused networks) or
+    /// "volumes" (unused volumes – DATA LOSS)
+    pub target: String,
+    /// volumes only: also remove unused *named* volumes, not just anonymous ones
+    /// (default false, DATA LOSS)
+    #[serde(default)]
+    pub all_volumes: bool,
+}
+
 // ---------- Helpers ----------
 
 fn derr(e: bollard::errors::Error) -> String {
@@ -359,6 +425,253 @@ fn stats_summary(name: &str, s: &ContainerStatsResponse) -> Value {
         "net_tx": human_bytes(tx),
         "pids": s.pids_stats.as_ref().and_then(|p| p.current),
     })
+}
+
+/// At most this many events are returned (the newest).
+const MAX_EVENTS: usize = 100;
+
+/// Container lifecycle actions worth showing (health-check execs etc. are noise).
+const EVENT_ACTIONS: [&str; 11] = [
+    "create", "start", "restart", "stop", "die", "kill", "oom", "destroy", "pause", "unpause",
+    "update",
+];
+
+fn event_line(ev: &EventMessage) -> String {
+    let attrs = ev.actor.as_ref().and_then(|a| a.attributes.as_ref());
+    let attr = |k: &str| attrs.and_then(|a| a.get(k)).map(String::as_str);
+    let name = attr("name")
+        .map(str::to_string)
+        .or_else(|| {
+            ev.actor
+                .as_ref()
+                .and_then(|a| a.id.as_deref())
+                .map(short_id)
+        })
+        .unwrap_or_default();
+    let typ = ev.typ.map(|t| t.to_string()).unwrap_or_default();
+    let action = ev.action.as_deref().unwrap_or_default();
+    let mut line = format!("{} ", fmt_unix_utc(ev.time.unwrap_or(0)));
+    if typ != "container" {
+        line.push_str(&format!("{typ} "));
+    }
+    line.push_str(&format!("{action} {name}"));
+    if let Some(code) = attr("exitCode") {
+        line.push_str(&format!(" exitCode={code}"));
+    }
+    if let Some(sig) = attr("signal") {
+        line.push_str(&format!(" signal={sig}"));
+    }
+    line
+}
+
+fn event_matches(ev: &EventMessage, p: &EventsParams) -> bool {
+    let attrs = ev.actor.as_ref().and_then(|a| a.attributes.as_ref());
+    let attr = |k: &str| attrs.and_then(|a| a.get(k)).map(String::as_str);
+    if let Some(proj) = &p.project
+        && attr("com.docker.compose.project") != Some(proj.as_str())
+    {
+        return false;
+    }
+    if let Some(c) = &p.container {
+        let c = c.trim_start_matches('/');
+        let id = ev.actor.as_ref().and_then(|a| a.id.as_deref());
+        if attr("name") != Some(c) && !id.is_some_and(|id| c.len() >= 6 && id.starts_with(c)) {
+            return false;
+        }
+    }
+    if p.all {
+        return true;
+    }
+    let is_container = ev.typ.is_some_and(|t| t.to_string() == "container");
+    let action = ev.action.as_deref().unwrap_or_default();
+    is_container && (EVENT_ACTIONS.contains(&action) || action.starts_with("health_status"))
+}
+
+/// A container that did something (or has a problem) within the window, from its state.
+/// Unlike the event buffer, this covers any time range.
+fn container_activity(c: &ContainerInspectResponse, since: i64) -> Option<Value> {
+    let state = c.state.as_ref()?;
+    let started = state.started_at.as_deref().and_then(parse_rfc3339);
+    let finished = state.finished_at.as_deref().and_then(parse_rfc3339);
+    let running = state.running == Some(true);
+    let health = state
+        .health
+        .as_ref()
+        .and_then(|h| h.status)
+        .map(|s| s.to_string());
+    let unhealthy = health.as_deref() == Some("unhealthy");
+    let restarting = state.restarting == Some(true);
+    let oom = state.oom_killed == Some(true);
+    let restart_count = c.restart_count.unwrap_or(0);
+    let recent = started.is_some_and(|t| t >= since) || finished.is_some_and(|t| t >= since);
+    if !(recent || unhealthy || restarting || (oom && !running)) {
+        return None;
+    }
+    let labels = c.config.as_ref().and_then(|cfg| cfg.labels.as_ref());
+    let label = |k: &str| labels.and_then(|l| l.get(k)).cloned();
+    let health_output = unhealthy
+        .then(|| {
+            state
+                .health
+                .as_ref()?
+                .log
+                .as_ref()?
+                .last()?
+                .output
+                .as_ref()
+                .map(|o| o.trim().chars().take(300).collect::<String>())
+        })
+        .flatten()
+        .filter(|o| !o.is_empty());
+    Some(without_nulls(json!({
+        "name": c.name.as_deref().map(|n| n.trim_start_matches('/')),
+        "project": label("com.docker.compose.project"),
+        "service": label("com.docker.compose.service"),
+        "state": state.status.map(|s| s.to_string()),
+        "health": health,
+        "health_output": health_output,
+        "started_at": started.map(fmt_unix_utc),
+        "finished_at": finished.filter(|_| !running || finished >= started).map(fmt_unix_utc),
+        "exit_code": (!running).then_some(state.exit_code).flatten(),
+        "oom_killed": oom.then_some(true),
+        "restart_count": (restart_count > 0).then_some(restart_count),
+        "error": state.error.as_deref().filter(|e| !e.is_empty()),
+    })))
+}
+
+/// Drops `null` fields of an object: shorter output for sparse records.
+fn without_nulls(mut v: Value) -> Value {
+    if let Value::Object(m) = &mut v {
+        m.retain(|_, x| !x.is_null());
+    }
+    v
+}
+
+/// Size, free space and usage of the filesystems holding the compose roots.
+fn filesystems(paths: &[PathBuf]) -> Vec<Value> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut seen: Vec<(u64, Value)> = Vec::new();
+    for path in paths {
+        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            continue;
+        };
+        // SAFETY: statvfs only writes into the zeroed struct we pass; the path is a valid
+        // NUL-terminated string.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            continue;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let (fsid, bs, blocks, bavail, bfree) = (
+            st.f_fsid as u64,
+            st.f_frsize as u64,
+            st.f_blocks as u64,
+            st.f_bavail as u64,
+            st.f_bfree as u64,
+        );
+        if let Some((_, v)) = seen.iter_mut().find(|(id, _)| *id == fsid) {
+            if let Some(Value::Array(a)) = v.get_mut("paths") {
+                a.push(json!(path));
+            }
+            continue;
+        }
+        let total = blocks * bs;
+        let used = blocks.saturating_sub(bfree) * bs;
+        let avail = bavail * bs;
+        let pct = if used + avail > 0 {
+            (used as f64 * 1000.0 / (used + avail) as f64).round() / 10.0
+        } else {
+            0.0
+        };
+        seen.push((
+            fsid,
+            json!({
+                "paths": [path],
+                "size": human_bytes(total),
+                "used": human_bytes(used),
+                "available": human_bytes(avail),
+                "used_percent": pct,
+            }),
+        ));
+    }
+    seen.into_iter().map(|(_, v)| v).collect()
+}
+
+fn usage_summary(
+    total: Option<i64>,
+    reclaimable: Option<i64>,
+    count: Option<i64>,
+    active: Option<i64>,
+) -> Value {
+    let b = |v: Option<i64>| human_bytes(v.unwrap_or(0).max(0) as u64);
+    json!({
+        "count": count.unwrap_or(0),
+        "in_use": active.unwrap_or(0),
+        "size": b(total),
+        "reclaimable": b(reclaimable),
+    })
+}
+
+/// The largest entries of a `/system/df` item list: (name, size, extra).
+fn largest(
+    items: &[Value],
+    name: impl Fn(&Value) -> String,
+    size: impl Fn(&Value) -> i64,
+    extra: impl Fn(&Value) -> Value,
+) -> Vec<Value> {
+    let mut v: Vec<&Value> = items.iter().collect();
+    v.sort_by_key(|i| std::cmp::Reverse(size(i)));
+    v.into_iter()
+        .take(10)
+        .filter(|i| size(i) > 0)
+        .map(|i| {
+            let mut o = json!({ "name": name(i), "size": human_bytes(size(i) as u64) });
+            if let (Value::Object(m), Value::Object(e)) = (&mut o, extra(i)) {
+                m.extend(e);
+            }
+            o
+        })
+        .collect()
+}
+
+fn port_conflict_text(project: &str, conflicts: &[String]) -> String {
+    format!(
+        "✘ Port conflict, '{project}' was not deployed:\n- {}\n\nChange the host port (compose \
+         file or .env) or stop the other container. port_list shows the ports in use.",
+        conflicts.join("\n- ")
+    )
+}
+
+/// Diff of a written file for the tool result (shortened) and the audit log.
+fn diff_report(tool: &str, path: &std::path::Path, old: &str, new: &str, max: usize) -> String {
+    let d = line_diff(old, new, 2);
+    if d.text.is_empty() {
+        return "\nNo changes to the content.".into();
+    }
+    audit::file_changed(tool, path, &d);
+    let mut text = d.text;
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("\n[… diff truncated …]");
+    }
+    format!(
+        "\nChanges (+{} −{} lines):\n{}",
+        d.added,
+        d.removed,
+        text.trim_end()
+    )
+}
+
+fn client_addr(ctx: &RequestContext<RoleServer>) -> String {
+    ctx.extensions
+        .get::<Parts>()
+        .and_then(|p| p.extensions.get::<ConnectInfo<SocketAddr>>())
+        .map(|ci| ci.0.ip().to_canonical().to_string())
+        .unwrap_or_else(|| "stdio".into())
 }
 
 // ---------- Tools: read ----------
@@ -715,6 +1028,220 @@ impl ComposeMcp {
         let proj = self.compose.managed_project(&p.project).await?;
         to_json(&self.compose.env_overview(&proj).await?)
     }
+
+    /// What happened recently: crashes, restarts, OOM kills, health changes, deploys.
+    /// `containers` comes from each container's state (start/finish time, exit code, restart
+    /// count, OOM, health) and covers any time range. `events` comes from Docker's event
+    /// buffer, which only holds the last 256 events (health-check probes alone add three per
+    /// run) and is cleared when Docker restarts, so it often reaches back only minutes or hours.
+    #[tool(annotations(read_only_hint = true))]
+    async fn docker_events(&self, Parameters(p): Parameters<EventsParams>) -> ToolResult {
+        let since = parse_since(p.since.as_deref().unwrap_or("24h"))? as i64;
+        let now = now_unix();
+
+        // Container state: one inspect per (matching) container.
+        let mut filters = HashMap::new();
+        if let Some(proj) = &p.project {
+            filters.insert(
+                "label".to_string(),
+                vec![format!("com.docker.compose.project={proj}")],
+            );
+        }
+        let list = self
+            .docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters: (!filters.is_empty()).then_some(filters),
+                ..Default::default()
+            }))
+            .await
+            .map_err(derr)?;
+        let ids: Vec<String> = list
+            .into_iter()
+            .filter(|c| {
+                p.container.as_deref().is_none_or(|want| {
+                    let want = want.trim_start_matches('/');
+                    c.names
+                        .iter()
+                        .flatten()
+                        .any(|n| n.trim_start_matches('/') == want)
+                        || c.id
+                            .as_deref()
+                            .is_some_and(|id| want.len() >= 6 && id.starts_with(want))
+                })
+            })
+            .filter_map(|c| c.id)
+            .collect();
+        let docker = self.docker.clone();
+        let inspected = join_all(ids.iter().map(|id| {
+            let docker = docker.clone();
+            async move { docker.inspect_container(id, None).await.ok() }
+        }))
+        .await;
+        let mut containers: Vec<Value> = inspected
+            .iter()
+            .flatten()
+            .filter_map(|c| container_activity(c, since))
+            .collect();
+        containers.sort_by(|a, b| {
+            let key = |v: &Value| {
+                v["finished_at"]
+                    .as_str()
+                    .max(v["started_at"].as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            key(b).cmp(&key(a))
+        });
+
+        // Event buffer: read all of it once, filter here (also tells us how far back it goes).
+        let mut stream = self.docker.events(Some(EventsOptions {
+            since: Some("0".into()),
+            until: Some(now.to_string()),
+            filters: None,
+        }));
+        let mut oldest: Option<i64> = None;
+        let mut total = 0usize;
+        let mut events: Vec<String> = Vec::new();
+        while let Some(ev) = stream.next().await {
+            let ev = ev.map_err(derr)?;
+            total += 1;
+            let t = ev.time.unwrap_or(0);
+            oldest = Some(oldest.map_or(t, |o| o.min(t)));
+            if t >= since && event_matches(&ev, &p) {
+                events.push(event_line(&ev));
+            }
+        }
+        // Keep the newest ones.
+        let omitted = events.len().saturating_sub(MAX_EVENTS);
+        events.drain(..omitted);
+        let buffer_note = match oldest {
+            Some(o) if o > since && total >= 200 => Some(format!(
+                "Docker only keeps the last 256 events; the oldest one available is from {} UTC. \
+                 Earlier events are lost – rely on `containers` for that time.",
+                fmt_unix_utc(o)
+            )),
+            None => Some(
+                "Docker's event buffer is empty (it is cleared when Docker restarts).".to_string(),
+            ),
+            _ => None,
+        };
+        to_json(&without_nulls(json!({
+            "window": format!("{} – {} UTC", fmt_unix_utc(since), fmt_unix_utc(now)),
+            "containers": containers,
+            "events": events,
+            "events_omitted": (omitted > 0).then_some(omitted),
+            "event_buffer": buffer_note,
+        })))
+    }
+
+    /// Disk space: free space on the filesystems of the compose roots, and what Docker uses
+    /// for images, containers, volumes and build cache, including what is reclaimable and
+    /// the largest images and volumes.
+    #[tool(annotations(read_only_hint = true))]
+    async fn disk_usage(&self) -> ToolResult {
+        let roots = self.compose.roots().to_vec();
+        let fs = tokio::task::spawn_blocking(move || filesystems(&roots))
+            .await
+            .map_err(|e| e.to_string())?;
+        let docker = match self
+            .docker
+            .df(Some(DataUsageOptions {
+                verbose: true,
+                ..Default::default()
+            }))
+            .await
+        {
+            Ok(df) => {
+                let img = df.image_usage.unwrap_or_default();
+                let con = df.container_usage.unwrap_or_default();
+                let vol = df.volume_usage.unwrap_or_default();
+                let bc = df.build_cache_usage.unwrap_or_default();
+                let str_of = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
+                let vol_items = vol.items.clone().unwrap_or_default();
+                let unused_volumes: Vec<Value> = vol_items
+                    .iter()
+                    .filter(|v| v["UsageData"]["RefCount"].as_i64() == Some(0))
+                    .take(30)
+                    .map(|v| {
+                        json!({
+                            "name": str_of(v, "Name"),
+                            "size": human_bytes(v["UsageData"]["Size"].as_i64().unwrap_or(0).max(0) as u64),
+                            "project": v["Labels"]["com.docker.compose.project"].as_str(),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "images": usage_summary(img.total_size, img.reclaimable, img.total_count, img.active_count),
+                    "containers": usage_summary(con.total_size, con.reclaimable, con.total_count, con.active_count),
+                    "volumes": usage_summary(vol.total_size, vol.reclaimable, vol.total_count, vol.active_count),
+                    "build_cache": usage_summary(bc.total_size, bc.reclaimable, bc.total_count, bc.active_count),
+                    "largest_images": largest(
+                        &img.items.unwrap_or_default(),
+                        |i| i["RepoTags"].as_array().and_then(|t| t.first()).and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| short_id(i["Id"].as_str().unwrap_or_default())),
+                        |i| i["Size"].as_i64().unwrap_or(0),
+                        |i| json!({ "containers": i["Containers"] }),
+                    ),
+                    "largest_volumes": largest(
+                        &vol_items,
+                        |v| str_of(v, "Name"),
+                        |v| v["UsageData"]["Size"].as_i64().unwrap_or(0),
+                        |v| json!({ "in_use": v["UsageData"]["RefCount"].as_i64().unwrap_or(0) > 0 }),
+                    ),
+                    "unused_volumes": unused_volumes,
+                })
+            }
+            Err(e) => {
+                // The socket proxy blocks /system/df unless SYSTEM=1: fall back to the image list.
+                tracing::debug!("system/df unavailable: {e}");
+                let imgs = self
+                    .docker
+                    .list_images(None::<ListImagesOptions>)
+                    .await
+                    .map_err(derr)?;
+                let total: i64 = imgs.iter().map(|i| i.size.max(0)).sum();
+                json!({
+                    "images": {
+                        "count": imgs.len(),
+                        "size_upper_bound": human_bytes(total as u64),
+                    },
+                    "note": "Exact numbers (shared layers, volumes, containers, build cache) \
+                        need SYSTEM: 1 in the socket proxy.",
+                })
+            }
+        };
+        to_json(&json!({ "filesystems": fs, "docker": docker }))
+    }
+
+    /// Host ports published by running containers, sorted by port – use it to pick a free
+    /// port for a new service. Ports the host itself uses (e.g. the NAS web interface, SSH)
+    /// and ports of containers with network_mode: host are not visible here.
+    #[tool(annotations(read_only_hint = true))]
+    async fn port_list(&self) -> ToolResult {
+        let running = self
+            .docker
+            .list_containers(None::<ListContainersOptions>)
+            .await
+            .map_err(derr)?;
+        let host_net: Vec<String> = running
+            .iter()
+            .filter(|c| {
+                c.host_config
+                    .as_ref()
+                    .and_then(|h| h.network_mode.as_deref())
+                    == Some("host")
+            })
+            .filter_map(|c| c.names.as_ref()?.first().cloned())
+            .map(|n| n.trim_start_matches('/').to_string())
+            .collect();
+        let used = ports::from_containers(&running);
+        to_json(&json!({
+            "ports": ports::overview(&used),
+            "host_network_containers": host_net,
+        }))
+    }
 }
 
 // ---------- Tools: granted files ----------
@@ -775,6 +1302,11 @@ impl ComposeMcp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let old = if existed {
+            tokio::fs::read_to_string(&path).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
         if existed {
             tokio::fs::copy(&path, path.with_file_name(format!("{name}.bak")))
                 .await
@@ -785,10 +1317,17 @@ impl ComposeMcp {
         tokio::fs::write(&path, &p.content)
             .await
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let diff = diff_report(
+            "file_write",
+            &path,
+            &old,
+            &p.content,
+            self.cfg.max_output_bytes / 4,
+        );
         Ok(if existed {
-            format!("✔ {} updated (backup: {name}.bak)", path.display())
+            format!("✔ {} updated (backup: {name}.bak){diff}", path.display())
         } else {
-            format!("✔ {} created", path.display())
+            format!("✔ {} created{diff}", path.display())
         })
     }
 }
@@ -796,6 +1335,51 @@ impl ComposeMcp {
 // ---------- Tools: operate ----------
 
 impl ComposeMcp {
+    /// Host ports the resolved compose model wants that collide with each other or with
+    /// running containers of other projects.
+    async fn port_conflicts(
+        &self,
+        config: &Value,
+        services: &[String],
+    ) -> Result<Vec<String>, String> {
+        let wanted = ports::from_compose_config(config, services);
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let running = self
+            .docker
+            .list_containers(None::<ListContainersOptions>)
+            .await
+            .map_err(derr)?;
+        Ok(ports::conflicts(&wanted, &ports::from_containers(&running)))
+    }
+
+    /// Refuse to deploy a project whose host ports are taken (compose would fail halfway).
+    /// If the check itself cannot run, compose gets its chance.
+    async fn check_project_ports(
+        &self,
+        proj: &ComposeProject,
+        services: &[String],
+    ) -> Result<(), String> {
+        let config = match self
+            .compose
+            .config_json(&proj.working_dir, &proj.config_files, Some(&proj.name))
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(project = %proj.name, "port check skipped: {e}");
+                return Ok(());
+            }
+        };
+        let conflicts = self.port_conflicts(&config, services).await?;
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(port_conflict_text(&proj.name, &conflicts))
+        }
+    }
+
     fn guard_self_container(&self, container: &str, action: &str) -> Result<(), String> {
         if self.me.is_me(container) {
             return Err(format!(
@@ -938,6 +1522,7 @@ impl ComposeMcp {
         if p.remove_orphans {
             args.push("--remove-orphans".into());
         }
+        self.check_project_ports(&proj, &p.services).await?;
         args.extend(p.services);
         let out = self.compose.run(&proj, &args).await?;
         run_result("up", &proj.name, out)
@@ -1048,8 +1633,26 @@ impl ComposeMcp {
                 check.output
             ));
         }
+        // Port check on the new content (resolved with the project's .env). A conflict does
+        // not stop the write – the file is valid – but it stops a deploy.
+        let conflicts = match self
+            .compose
+            .config_json(&dir, std::slice::from_ref(&tmp), None)
+            .await
+        {
+            Ok(cfg) => self.port_conflicts(&cfg, &[]).await.unwrap_or_default(),
+            Err(e) => {
+                tracing::warn!("port check skipped: {e}");
+                Vec::new()
+            }
+        };
 
         let existed = path.exists();
+        let old = if existed {
+            tokio::fs::read_to_string(&path).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
         if existed {
             let bak = dir.join(format!("{file_name}.bak"));
             tokio::fs::copy(&path, &bak)
@@ -1060,15 +1663,33 @@ impl ComposeMcp {
             .await
             .map_err(|e| e.to_string())?;
         let mut msg = format!(
-            "✔ {} {} (validated{})",
+            "✔ {} {} (validated{}){}",
             path.display(),
             if existed { "updated" } else { "created" },
             if existed {
                 format!(", Backup: {file_name}.bak")
             } else {
                 String::new()
-            }
+            },
+            diff_report(
+                "compose_write_file",
+                &path,
+                &old,
+                &p.content,
+                self.cfg.max_output_bytes / 4
+            )
         );
+        if !conflicts.is_empty() {
+            let warn = format!(
+                "⚠ Port conflicts:\n- {}\nChange the host port or stop the other container \
+                 before deploying (port_list shows the ports in use).",
+                conflicts.join("\n- ")
+            );
+            if p.deploy {
+                return Err(format!("{msg}\n\n{warn}\nNot deployed."));
+            }
+            msg = format!("{msg}\n\n{warn}");
+        }
 
         if p.deploy {
             // Resolve the project afresh via the filesystem (the name may come from `name:`).
@@ -1155,6 +1776,112 @@ impl ComposeMcp {
             human_bytes(res.space_reclaimed.unwrap_or(0).max(0) as u64)
         ))
     }
+
+    /// Remove all stopped containers, unused networks or unused volumes. Stopped containers
+    /// of compose projects are removed too (compose_up recreates them). Volumes: by default
+    /// only anonymous ones; all_volumes=true also removes unused named volumes (DATA LOSS).
+    /// Check disk_usage first.
+    #[tool(annotations(destructive_hint = true))]
+    async fn docker_prune(&self, Parameters(p): Parameters<DockerPruneParams>) -> ToolResult {
+        match p.target.as_str() {
+            "containers" => {
+                let res = self
+                    .docker
+                    .prune_containers(None::<PruneContainersOptions>)
+                    .await
+                    .map_err(derr)?;
+                let deleted = res.containers_deleted.unwrap_or_default();
+                Ok(format!(
+                    "✔ {} stopped containers removed, {} reclaimed",
+                    deleted.len(),
+                    human_bytes(res.space_reclaimed.unwrap_or(0).max(0) as u64)
+                ))
+            }
+            "networks" => {
+                let res = self
+                    .docker
+                    .prune_networks(None::<PruneNetworksOptions>)
+                    .await
+                    .map_err(derr)?;
+                let deleted = res.networks_deleted.unwrap_or_default();
+                Ok(format!(
+                    "✔ {} unused networks removed{}",
+                    deleted.len(),
+                    if deleted.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", deleted.join(", "))
+                    }
+                ))
+            }
+            "volumes" => {
+                let filters = p
+                    .all_volumes
+                    .then(|| HashMap::from([("all".to_string(), vec!["true".to_string()])]));
+                let res = self
+                    .docker
+                    .prune_volumes(Some(PruneVolumesOptions { filters }))
+                    .await
+                    .map_err(derr)?;
+                let deleted = res.volumes_deleted.unwrap_or_default();
+                Ok(format!(
+                    "✔ {} unused {}volumes removed, {} reclaimed{}",
+                    deleted.len(),
+                    if p.all_volumes { "" } else { "anonymous " },
+                    human_bytes(res.space_reclaimed.unwrap_or(0).max(0) as u64),
+                    if deleted.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", deleted.join(", "))
+                    }
+                ))
+            }
+            other => Err(format!(
+                "Unknown target '{other}' (allowed: containers, networks, volumes; images: image_prune)"
+            )),
+        }
+    }
+
+    /// Set a variable in a project's .env file – for secrets with generate=true, so the value
+    /// is never shown. Values are never read back. Keeps the previous file as .env.bak and
+    /// creates .env (mode 0600) if missing. Apply with compose_up (recreates the containers).
+    #[tool(annotations(destructive_hint = true))]
+    async fn compose_env_set(&self, Parameters(p): Parameters<EnvSetParams>) -> ToolResult {
+        let proj = self.compose.managed_project(&p.project).await?;
+        let (value, how) = match (p.value, p.generate) {
+            (Some(_), true) => return Err("Give either value or generate=true, not both".into()),
+            (None, false) => return Err("Give a value, or generate=true for a secret".into()),
+            (Some(v), false) => (v, "value set".to_string()),
+            (None, true) => {
+                let len = p.length.unwrap_or(32);
+                if !(16..=128).contains(&len) {
+                    return Err("length must be between 16 and 128".into());
+                }
+                (
+                    random_secret(len as usize)?,
+                    format!("generated a random {len}-character value, not shown"),
+                )
+            }
+        };
+        let replaced = self
+            .compose
+            .env_set(&proj, p.key.trim(), &value, p.overwrite)
+            .await?;
+        let ov = self.compose.env_overview(&proj).await?;
+        let mut msg = format!(
+            "✔ {} {} in {} ({how}). Apply it with compose_up – containers that use it are recreated.",
+            p.key.trim(),
+            if replaced { "replaced" } else { "added" },
+            ov.file.display(),
+        );
+        if !ov.missing.is_empty() {
+            msg.push_str(&format!(
+                "\nStill missing in .env: {}",
+                ov.missing.join(", ")
+            ));
+        }
+        Ok(msg)
+    }
 }
 
 // ---------- Handler ----------
@@ -1175,6 +1902,10 @@ impl ComposeMcp {
                 router += Self::files_write_router();
             }
         }
+        let mut prompts = Self::prompt_router();
+        if cfg.tier >= Tier::Admin {
+            prompts += Self::admin_prompt_router();
+        }
         Self {
             compose: Compose::new(cfg.clone(), docker.clone()),
             files,
@@ -1182,6 +1913,7 @@ impl ComposeMcp {
             cfg,
             me,
             tool_router: router,
+            prompt_router: prompts,
         }
     }
 
@@ -1191,28 +1923,87 @@ impl ComposeMcp {
 }
 
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for ComposeMcp {
+    /// Runs the tool and writes an audit record for every tool that is not read-only.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let read_only = self
+            .tool_router
+            .get(&request.name)
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false);
+        if read_only {
+            return self
+                .tool_router
+                .call(ToolCallContext::new(self, request, context))
+                .await;
+        }
+        let client = client_addr(&context);
+        let tool = request.name.to_string();
+        let args = audit::sanitize_args(request.arguments.as_ref());
+        let started = Instant::now();
+        let res = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        let ms = started.elapsed().as_millis() as u64;
+        let (failed, outcome) = match &res {
+            Ok(CallToolResponse::Complete(r)) => {
+                let failed = r.is_error == Some(true);
+                let text = r
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map(|t| t.text.as_str())
+                    .unwrap_or_default();
+                (failed, audit::outcome(text, failed))
+            }
+            Ok(_) => (false, "pending".to_string()),
+            Err(e) => (true, audit::outcome(&e.message, true)),
+        };
+        audit::tool_call(&client, &tool, &args, ms, failed, &outcome);
+        res
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "compose-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
-            .with_instructions(format!(
-                "Manages Docker and Docker Compose on a home server. Tier: {}. Compose roots: {}. \
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "compose-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(format!(
+            "Manages Docker and Docker Compose on a home server. Tier: {}. Compose roots: {}. \
                  Prefer compose_* tools for containers that belong to a compose project. \
                  Before changing a compose file, read it with compose_read_file. \
                  compose_env_keys shows which .env variables exist (names only). \
-                 Keep log output small with tail/since/grep.{}",
-                self.cfg.tier.as_str(),
-                fmt_roots(self.compose.roots()),
-                if self.files.grants().is_empty() {
-                    ""
-                } else {
-                    " The user granted extra files (e.g. a reverse proxy configuration): \
+                 Keep log output small with tail/since/grep. \
+                 For \"what happened\" questions use docker_events; for free ports port_list; \
+                 for disk space disk_usage.{}{}",
+            self.cfg.tier.as_str(),
+            fmt_roots(self.compose.roots()),
+            if self.cfg.tier >= Tier::Admin {
+                " Secrets belong in .env, never in a compose file: reference them as ${VAR} \
+                     and create them with compose_env_set generate=true."
+            } else {
+                ""
+            },
+            if self.files.grants().is_empty() {
+                ""
+            } else {
+                " The user granted extra files (e.g. a reverse proxy configuration): \
                      file_list shows them; read a file before changing it."
-                }
-            ))
+            }
+        ))
     }
 }
 

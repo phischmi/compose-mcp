@@ -5,9 +5,12 @@
 //!   compose-mcp stdio        MCP over stdin/stdout (e.g. `docker exec -i compose-mcp /compose-mcp stdio`)
 //!   compose-mcp healthcheck  For the Docker HEALTHCHECK (a scratch image has no curl)
 
+mod audit;
 mod compose;
 mod config;
 mod files;
+mod ports;
+mod prompts;
 mod server;
 mod util;
 

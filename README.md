@@ -8,16 +8,60 @@ Made to run locally on a home server or NAS and to be used from Claude Code and 
 - **Compose:** full support through the bundled official `docker-compose`
 - **Guarded:** permission tiers, socket proxy, path guard, protection against shutting itself down
 - **Extra files:** grant single files or directories, e.g. your Traefik configuration
+- **Audit log:** every change is logged with client, arguments and a diff of written files
+- **Prompts:** ready-made workflows such as a health check or setting up a new stack
 
 ## Tools
 
 | Tier | Tools |
 |---|---|
-| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss); with granted paths: `file_list`, `file_read` |
-| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull` |
-| `admin` | + `compose_write_file` (validated with `compose config`, keeps a `.bak`, can deploy right away), `container_remove`, `image_remove`, `image_prune`, `compose_down` with `remove_volumes`; with write grants: `file_write` (keeps a `.bak`) |
+| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss), `docker_events` (crashes, restarts, OOM kills, health changes), `disk_usage` (free space, images/volumes/containers/build cache, reclaimable), `port_list` (host ports in use); with granted paths: `file_list`, `file_read` |
+| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (checks host ports first, waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull` |
+| `admin` | + `compose_write_file` (validated with `compose config`, checks host ports, shows a diff, keeps a `.bak`, can deploy right away), `compose_env_set` (sets or generates `.env` values without showing them), `container_remove`, `image_remove`, `image_prune`, `docker_prune` (stopped containers, unused networks or volumes), `compose_down` with `remove_volumes`; with write grants: `file_write` (shows a diff, keeps a `.bak`) |
 
 Each tier includes the ones before it. Tools of higher tiers are not offered at all.
+
+**What happened?** `docker_events` combines two sources. The state of each container (start
+and finish time, exit code, restart count, OOM kill, health) covers any time range. Docker's
+event buffer adds the details, but it only holds the last 256 events and is cleared when Docker
+restarts. Health checks alone produce three events per probe, so on a typical home server the
+buffer often reaches back only minutes or hours; the result says how far.
+
+**Port check:** `compose_up` refuses to start a project whose host ports are already published
+by a container of another project, or published twice within the project. `compose_write_file`
+writes the file anyway (it is valid) and warns, but does not deploy. Only ports published by
+Docker are known: ports the host itself uses (NAS web interface, SSH, SMB) and containers with
+`network_mode: host` are not visible.
+
+**Disk usage** needs `SYSTEM: 1` in the socket proxy (only `/system/df`, read-only) for exact
+numbers. Without it, `disk_usage` shows free space and an estimate from the image list.
+
+## Prompts
+
+compose-mcp offers MCP prompts: ready-made workflows you pick in the client (in Claude Code
+they appear as slash commands, e.g. `/mcp__compose-mcp__health_check`).
+
+| Prompt | Tier | What it does |
+|---|---|---|
+| `health_check` | all | Looks for unhealthy, crashing or restarting containers, OOM kills and low disk space, and reports problems with causes and fixes |
+| `troubleshoot` | all | Finds out why a project or container misbehaves (`target`, optional `symptom`) |
+| `cleanup` | all | Shows what takes up disk space and proposes a cleanup; cleans up after your OK in the admin tier |
+| `new_stack` | admin | Sets up a new stack (`app`, optional `notes`) in the style of your existing ones, with generated secrets in `.env` |
+
+All prompts tell Claude to ask before changing anything.
+
+## Secrets in .env
+
+`compose_env_set` writes a single variable into a project's `.env`, so Claude can set up a new
+stack without you editing files by hand:
+
+- `generate: true` creates a random 32-character secret (16–128 with `length`). It goes straight
+  into `.env`; neither Claude nor the log ever sees it.
+- `value` sets a plain value such as a port or time zone. Values are never read back.
+- An existing variable is only replaced with `overwrite: true`. Careful with passwords a
+  service already initialized its data with: changing only `.env` locks the service out.
+- The previous file is kept as `.env.bak`; a new `.env` is created with mode `0600`.
+- Containers pick up the change on the next `compose_up` (they are recreated).
 
 ## Installation
 
@@ -119,12 +163,13 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 - **LAN only:** Requests from addresses outside `COMPOSE_MCP_ALLOWED_NETS` get a 403, before the token is checked. The port only listens on `BIND_IP`. Requests with an `Origin` header (browsers) are rejected.
 - **Token:** HTTP does not start without a token. Do not expose the port through a reverse proxy.
 - **Container:** runs as a regular user, without capabilities (`cap_drop: ALL`), with `no-new-privileges` and a read-only filesystem. The socket proxy sits in an internal network without internet access.
-- **Socket proxy:** blocks `exec`, `build`, swarm, secrets and system endpoints. For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
+- **Socket proxy:** blocks `exec`, `build`, swarm and secrets. `SYSTEM: 1` only opens `/system/df` (disk usage, read-only). For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
 - **Limit of the proxy:** Whoever may create containers (`operate`/`admin` with compose) is effectively root on the host. A compose file can mount `/` or set `privileged: true`. So `admin` means "Claude may do anything".
-- **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read.
+- **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read; `compose_env_set` (admin) can only write single variables into it.
 - **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`: `compose_env_keys` only shows the names.
 - **Environment:** docker-compose only gets the variables it needs (`PATH`, `HOME`, `DOCKER_*`, `TZ`), so a compose file cannot interpolate compose-mcp's own settings such as its token.
 - **Self-protection:** `down`/`stop`/`restart`/`remove`/`force-recreate` on compose-mcp itself is refused.
+- **Audit log:** every tool call that changes something is logged with the target `audit`: client address, tool, arguments, duration and outcome. File contents are replaced by their size and `.env` values by `***`. Written compose files and granted files also get a log line with the diff, so secrets written directly into such files end up in the log. Show it with `docker logs compose-mcp 2>&1 | grep audit`.
 - **Image builds:** projects with `build:` are not supported (`BUILD: 0`). Use a prebuilt image, e.g. from ghcr.io.
 
 ## Releases

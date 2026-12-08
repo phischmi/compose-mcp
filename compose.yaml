@@ -9,7 +9,7 @@ name: compose-mcp
 
 services:
   # Filters the Docker API: compose-mcp only sees what is enabled here.
-  # No exec, no build, no swarm/secrets/system.
+  # No exec, no build, no swarm/secrets.
   socket-proxy:
     image: lscr.io/linuxserver/socket-proxy:latest
     container_name: compose-mcp-socket-proxy
@@ -23,6 +23,8 @@ services:
       PING: 1
       EVENTS: 1
       DISTRIBUTION: 1
+      # Only /system/df (read-only): exact disk usage for the disk_usage tool
+      SYSTEM: 1
       ALLOW_LOGS: 1
       # Write access (set to 0 for COMPOSE_MCP_TIER=read)
       POST: 1

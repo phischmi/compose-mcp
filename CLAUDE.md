@@ -9,10 +9,13 @@ reachable from outside. The repository is public (MIT license); images are built
 
 - `src/main.rs`: CLI modes (HTTP, `stdio`, `healthcheck`), network filter and bearer auth as axum middleware, Streamable HTTP via `rmcp` (stateless, JSON responses, `Origin` header rejected)
 - `src/config.rs`: configuration from env (`COMPOSE_MCP_*`), the tiers `read` < `operate` < `admin`, `IpNet` (CIDR without an extra crate)
-- `src/server.rs`: all tools with `#[tool_router]`, one router per tier (`read_router`, `operate_router`, `admin_router`), self-protection (`SelfInfo`)
-- `src/compose.rs`: project discovery (compose labels plus a filesystem scan of the roots; single projects are looked up by label filter first), path guard, running the bundled `docker-compose` binary
+- `src/server.rs`: all tools with `#[tool_router]`, one router per tier (`read_router`, `operate_router`, `admin_router`), self-protection (`SelfInfo`), `call_tool` wrapper for the audit log
+- `src/compose.rs`: project discovery (compose labels plus a filesystem scan of the roots; single projects are looked up by label filter first), path guard, running the bundled `docker-compose` binary, `compose config --format json` for internal checks, `.env` writing
+- `src/ports.rs`: host ports in use (from container summaries), ports a project wants (from the resolved compose model), conflict detection
+- `src/prompts.rs`: MCP prompts (`health_check`, `troubleshoot`, `cleanup`; `new_stack` admin only)
+- `src/audit.rs`: audit records (tracing target `audit`), argument sanitizing
 - `src/files.rs`: granted extra files (`COMPOSE_MCP_READ_PATHS`/`COMPOSE_MCP_WRITE_PATHS`): path guard, secret-name denylist, listing
-- `src/util.rs`: output truncation, env value redaction, formatting
+- `src/util.rs`: output truncation, env value redaction, formatting, UTC time without chrono, line diff
 - `Dockerfile`: native build stage, cross-compiles to musl with cargo-zigbuild (no QEMU), `FROM scratch` runtime
 - `.github/workflows/ci.yml`: fmt/clippy/test, then a multi-arch image to ghcr.io (tag `vX.Y.Z` → `:X.Y.Z`, `:X.Y`, `:latest`; `main` → `:main`)
 
@@ -26,7 +29,11 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Compose files can only be read/written if they are named `compose*`/`docker-compose*` and lie below the roots. `..` and symlinks pointing outside are rejected, `.env` is never readable.
 - `compose_write_file` validates with `compose config --quiet` first and keeps a `.bak`.
 - Extra files only through explicit grants. The most specific grant decides (a READ_PATHS file inside a WRITE_PATHS directory stays read-only; on a tie read-only wins). Secret-looking names (`.env*`, keys, `acme*.json`, htpasswd) are never accessible, also via symlinks. `file_write` refuses compose files, keeps a `.bak` and writes in place (keeps the inode for single-file bind mounts). File tools are only offered when grants exist; `file_write` only in the admin tier.
-- `compose_env_keys` shows `.env` variable names, never values.
+- `compose_env_keys` shows `.env` variable names, never values. `compose_env_set` (admin) writes single variables, never reads values back; `generate` creates secrets Claude never sees. Single-line values only; plain values unquoted, others single-quoted (literal in compose), values with `'` refused. Existing keys need `overwrite`; `.env.bak` is kept; a new `.env` gets mode 0600.
+- Port check: `compose_up` refuses, `compose_write_file` warns (and skips `deploy`) when host ports collide with running containers of other projects or within the project. The resolved model from `compose config --format json` contains env values: it is parsed internally and never returned. If the check cannot run, compose gets its chance.
+- `docker_events`: Docker keeps only the last 256 events in memory (health-check execs add three per probe, so that is often only minutes). Container state from inspect (start/finish, exit code, restart count, OOM, health) is therefore the primary source; events are read in full once and filtered locally, which also shows how far back the buffer reaches.
+- Audit log: every non-read-only tool call is logged (target `audit`) with client IP (from axum `ConnectInfo` in the rmcp request parts; "stdio" otherwise), arguments (`content` → size, `value` → `***`), duration and outcome. File writes add a diff record. No audit file: the container is read-only, the log goes to `docker logs`.
+- `disk_usage` uses `/system/df` (needs `SYSTEM: 1` in the proxy, only that endpoint exists under `/system`); without it, a fallback from the image list. Filesystem stats via `libc::statvfs` on the compose roots.
 - docker-compose runs with a cleared environment (only `PATH`, `HOME`, `TZ`, `DOCKER_*`), so compose files cannot interpolate `COMPOSE_MCP_TOKEN`.
 - Down/stop/restart/remove/force-recreate on our own container or service are refused.
 - Service names starting with `-` are rejected (otherwise flags such as `--follow` could reach docker-compose as arguments).
@@ -37,6 +44,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 ## Status
 
 - Tested against Docker Engine 29.9 and Compose v5.7: all tools, path guard, self-protection, healthcheck.
+- `docker_events`, `disk_usage` (with and without `SYSTEM`), `port_list`, port check, `compose_env_set`, `docker_prune`, prompts and audit log tested against Docker 29.9 and behind `linuxserver/socket-proxy` (December 2026).
 - Image build (amd64 and arm64) and the full stack behind `linuxserver/socket-proxy` are tested (December 2026).
   The proxy needs `ALLOW_LOGS: 1` (otherwise logs get a 403) and `DISABLE_IPV6: 1` (hosts without IPv6 in containers).
 - Still open: first run of the GitHub workflow and deployment on the NAS itself.
@@ -47,6 +55,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Verify the deployment on the NAS with the ghcr.io image
 - Verify the Traefik grants on the NAS
 - Maybe `compose_exec` (requires `EXEC: 1` in the proxy, admin tier only)
+- For other users: update check via registry digests (`DISTRIBUTION` is already allowed in the proxy) and update with rollback to the previous image IDs
 
 ## Commands
 

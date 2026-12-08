@@ -256,7 +256,55 @@ impl Compose {
         self.exec(cmd).await
     }
 
-    async fn exec(&self, mut cmd: Command) -> Result<RunOutput, String> {
+    /// `compose config --format json` for a set of files: the fully resolved model
+    /// (interpolated with the project's `.env`). Only for internal checks – it contains
+    /// environment values and must never be returned to the client.
+    pub async fn config_json(
+        &self,
+        project_dir: &Path,
+        files: &[PathBuf],
+        project_name: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut cmd = Command::new(&self.cfg.compose_bin);
+        cmd.arg("--ansi")
+            .arg("never")
+            .arg("--project-directory")
+            .arg(project_dir);
+        if let Some(name) = project_name {
+            cmd.arg("--project-name").arg(name);
+        }
+        for f in files {
+            cmd.arg("-f").arg(f);
+        }
+        cmd.arg("config").arg("--format").arg("json");
+        let out = self.exec_output(cmd).await?;
+        if !out.status.success() {
+            return Err(truncate_tail(
+                &String::from_utf8_lossy(&out.stderr),
+                self.cfg.max_output_bytes,
+            ));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("compose config: {e}"))
+    }
+
+    async fn exec(&self, cmd: Command) -> Result<RunOutput, String> {
+        let out = self.exec_output(cmd).await?;
+        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !err.trim().is_empty() {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&err);
+        }
+        Ok(RunOutput {
+            success: out.status.success(),
+            exit_code: out.status.code(),
+            output: truncate_tail(&text, self.cfg.max_output_bytes),
+        })
+    }
+
+    async fn exec_output(&self, mut cmd: Command) -> Result<std::process::Output, String> {
         // Only pass on what docker-compose needs: compose files must not be able to
         // interpolate compose-mcp's own settings such as ${COMPOSE_MCP_TOKEN}.
         cmd.env_clear();
@@ -284,20 +332,7 @@ impl Compose {
                 )
             })?
             .map_err(|e| e.to_string())?;
-
-        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let err = String::from_utf8_lossy(&out.stderr);
-        if !err.trim().is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&err);
-        }
-        Ok(RunOutput {
-            success: out.status.success(),
-            exit_code: out.status.code(),
-            output: truncate_tail(&text, self.cfg.max_output_bytes),
-        })
+        Ok(out)
     }
 
     /// Names in the project's `.env` (never the values) and the variables its compose
@@ -331,6 +366,63 @@ impl Compose {
             .filter(|v| !ov.defined.contains(v))
             .collect();
         Ok(ov)
+    }
+
+    /// Set one variable in the project's `.env` (created with mode 0600 if missing).
+    /// The previous file is kept as `.env.bak`. Returns whether the key existed before.
+    pub async fn env_set(
+        &self,
+        project: &ComposeProject,
+        key: &str,
+        value: &str,
+        overwrite: bool,
+    ) -> Result<bool, String> {
+        let env_path = project.working_dir.join(".env");
+        let line = env_line(key, value)?;
+        let existed_file = env_path.exists();
+        let old = if existed_file {
+            if !env_path.is_file() || !self.is_within_roots(&env_path) {
+                return Err(".env is not a regular file inside the compose roots".into());
+            }
+            tokio::fs::read_to_string(&env_path)
+                .await
+                .map_err(|e| format!("{}: {e}", env_path.display()))?
+        } else {
+            String::new()
+        };
+        let (new, existed_key) = replace_env_key(&old, key, &line);
+        if existed_key && !overwrite {
+            return Err(format!(
+                "{key} is already set in .env. Pass overwrite=true to replace it – careful with \
+                 passwords a service has already initialized its data with (e.g. a database)."
+            ));
+        }
+        if existed_file {
+            let bak = project.working_dir.join(".env.bak");
+            tokio::fs::copy(&env_path, &bak)
+                .await
+                .map_err(|e| format!("Backup failed: {e}"))?;
+            // Written in place: keeps owner, mode and inode of the existing file.
+            tokio::fs::write(&env_path, new)
+                .await
+                .map_err(|e| format!("{}: {e}", env_path.display()))?;
+        } else {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = env_path.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(new.as_bytes()))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{}: {e}", env_path.display()))?;
+        }
+        Ok(existed_key)
     }
 
     /// Resolve and guard the path of a compose file (absolute, or relative to the first root).
@@ -458,6 +550,78 @@ fn env_file_keys(content: &str) -> (Vec<String>, Vec<String>) {
         defined.push(key.to_string());
     }
     (defined, empty)
+}
+
+/// A valid `KEY=value` line for compose's .env parser. Plain values stay unquoted;
+/// anything else is single-quoted (taken literally, no `$` interpolation).
+fn env_line(key: &str, value: &str) -> Result<String, String> {
+    let key_ok = !key.is_empty()
+        && !key.starts_with(|c: char| c.is_ascii_digit())
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !key_ok {
+        return Err(format!(
+            "'{key}' is not a valid variable name (letters, digits, _; not starting with a digit)"
+        ));
+    }
+    if value.contains(['\n', '\r', '\0']) {
+        return Err("The value must be a single line".into());
+    }
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_.,:/@+%=~^".contains(c));
+    if plain {
+        Ok(format!("{key}={value}"))
+    } else if !value.contains('\'') {
+        Ok(format!("{key}='{value}'"))
+    } else {
+        Err("Values containing a single quote are not supported here; set it by hand".into())
+    }
+}
+
+/// Replace every definition of `key` with `line` (at the position of the first one) or
+/// append it. Returns the new content and whether the key was defined before.
+fn replace_env_key(content: &str, key: &str, line: &str) -> (String, bool) {
+    let mut out = String::with_capacity(content.len() + line.len() + 1);
+    let mut found = false;
+    for l in content.lines() {
+        let t = l.trim_start();
+        let t = t.strip_prefix("export ").unwrap_or(t);
+        let is_key = t
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == key && !t.starts_with('#'));
+        if is_key {
+            if !found {
+                out.push_str(line);
+                out.push('\n');
+                found = true;
+            }
+            continue;
+        }
+        out.push_str(l);
+        out.push('\n');
+    }
+    if !found {
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, found)
+}
+
+/// Random alphanumeric string from the OS RNG.
+pub fn random_secret(len: usize) -> Result<String, String> {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        getrandom::fill(&mut buf).map_err(|e| format!("No randomness available: {e}"))?;
+        for b in buf {
+            // Rejection sampling: 248 = 4 * 62, keeps the distribution uniform.
+            if b < 248 && out.len() < len {
+                out.push(CHARS[(b % 62) as usize] as char);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Variables a compose file interpolates without a default (`${A}`, `$A`, `${A:?err}`;
@@ -597,6 +761,38 @@ mod tests {
         );
         let v: Vec<&str> = v.iter().map(String::as_str).collect();
         assert_eq!(v, ["PLAIN", "REQ", "TAG", "_UNDER"]);
+    }
+
+    #[test]
+    fn env_lines() {
+        assert_eq!(env_line("A", "x1-_.:/@").unwrap(), "A=x1-_.:/@");
+        assert_eq!(env_line("A", "").unwrap(), "A=");
+        assert_eq!(env_line("A", "a b$c#d").unwrap(), "A='a b$c#d'");
+        assert!(env_line("A", "it's").is_err());
+        assert!(env_line("A", "x\ny").is_err());
+        assert!(env_line("1A", "x").is_err());
+        assert!(env_line("A-B", "x").is_err());
+        assert!(env_line("", "x").is_err());
+    }
+
+    #[test]
+    fn env_replace() {
+        let (s, f) = replace_env_key("A=1\n# B=old\nexport B=2\nC=3\nB=4", "B", "B=new");
+        assert!(f);
+        assert_eq!(s, "A=1\n# B=old\nB=new\nC=3\n");
+        let (s, f) = replace_env_key("A=1", "BB", "BB=x");
+        assert!(!f);
+        assert_eq!(s, "A=1\nBB=x\n");
+        let (s, _) = replace_env_key("", "A", "A=x");
+        assert_eq!(s, "A=x\n");
+    }
+
+    #[test]
+    fn secrets() {
+        let a = random_secret(32).unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(a, random_secret(32).unwrap());
     }
 
     #[test]

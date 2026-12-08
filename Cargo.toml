@@ -1,6 +1,6 @@
 [package]
 name = "compose-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lean MCP server for Docker and Docker Compose"
 license = "MIT"
@@ -11,6 +11,8 @@ anyhow = "1.0.105"
 axum = "0.8.9"
 bollard = "0.22"
 futures = "0.3.34"
+getrandom = "0.4.3"
+libc = "0.2.191"
 rmcp = { version = "3.12.1", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

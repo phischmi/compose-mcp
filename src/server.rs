@@ -1,4 +1,10 @@
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use axum::{extract::ConnectInfo, http::request::Parts};
 use bollard::{
@@ -6,11 +12,11 @@ use bollard::{
     container::LogOutput,
     models::{ContainerInspectResponse, ContainerStatsResponse, EventMessage},
     query_parameters::{
-        CreateImageOptions, DataUsageOptions, EventsOptions, ListContainersOptions,
-        ListImagesOptions, ListNetworksOptions, ListVolumesOptions, LogsOptions,
-        PruneContainersOptions, PruneImagesOptions, PruneNetworksOptions, PruneVolumesOptions,
-        RemoveContainerOptions, RemoveImageOptions, RestartContainerOptions, StartContainerOptions,
-        StatsOptions, StopContainerOptions,
+        CreateImageOptions, DataUsageOptions, EventsOptions, InspectImageOptions,
+        ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions,
+        LogsOptions, PruneContainersOptions, PruneImagesOptions, PruneNetworksOptions,
+        PruneVolumesOptions, RemoveContainerOptions, RemoveImageOptions, RestartContainerOptions,
+        StartContainerOptions, StatsOptions, StopContainerOptions, TagImageOptions,
     },
 };
 use futures::{StreamExt, TryStreamExt, future::join_all};
@@ -38,6 +44,7 @@ use crate::{
     config::{Config, Tier},
     files::Files,
     ports,
+    updates::{self, Status},
     util::{
         drop_keys, fmt_unix_utc, human_bytes, line_diff, now_unix, parse_rfc3339, redact_env_list,
         short_id, to_json, truncate_tail,
@@ -91,7 +98,14 @@ pub struct ComposeMcp {
     me: Arc<SelfInfo>,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
+    /// Registry digests by image reference, to spare registry rate limits.
+    digest_cache: DigestCache,
 }
+
+type DigestCache = Arc<Mutex<HashMap<String, (Instant, String)>>>;
+
+/// How long a registry digest is reused.
+const DIGEST_TTL: Duration = Duration::from_secs(30 * 60);
 
 // ---------- Parameter ----------
 
@@ -307,6 +321,34 @@ pub struct DockerPruneParams {
     /// (default false, DATA LOSS)
     #[serde(default)]
     pub all_volumes: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CheckUpdatesParams {
+    /// Only this compose project (default: all containers)
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Ask the registries again instead of reusing answers from the last 30 minutes
+    /// (default false; every lookup counts against Docker Hub's anonymous pull limit)
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ComposeUpdateParams {
+    /// Compose project name
+    pub project: String,
+    /// Limit to these services (default: all)
+    #[serde(default)]
+    pub services: Vec<String>,
+    /// Wait until the services are running/healthy, up to 120s (default true).
+    /// Set false for one-shot jobs that exit on their own.
+    #[serde(default)]
+    pub wait: Option<bool>,
+    /// Seconds to watch the updated containers before the update counts as good
+    /// (default 15, max 300). A crash, restart or unhealthy state in that time rolls back.
+    #[serde(default)]
+    pub verify_seconds: Option<u32>,
 }
 
 // ---------- Helpers ----------
@@ -664,6 +706,79 @@ fn diff_report(tool: &str, path: &std::path::Path, old: &str, new: &str, max: us
         d.removed,
         text.trim_end()
     )
+}
+
+fn label_of(c: &ContainerInspectResponse, key: &str) -> Option<String> {
+    c.config.as_ref()?.labels.as_ref()?.get(key).cloned()
+}
+
+fn name_of(c: &ContainerInspectResponse) -> String {
+    c.name
+        .as_deref()
+        .unwrap_or_default()
+        .trim_start_matches('/')
+        .to_string()
+}
+
+/// The image reference a container was created from, e.g. "nginx:alpine".
+fn image_ref_of(c: &ContainerInspectResponse) -> Option<String> {
+    c.config.as_ref()?.image.clone()
+}
+
+/// Registry digest of an image reference, reused for DIGEST_TTL.
+async fn remote_digest(
+    docker: &Docker,
+    cache: &DigestCache,
+    image_ref: &str,
+    refresh: bool,
+) -> Result<String, String> {
+    if !refresh
+        && let Some((at, d)) = cache.lock().ok().and_then(|c| c.get(image_ref).cloned())
+        && at.elapsed() < DIGEST_TTL
+    {
+        return Ok(d);
+    }
+    let info = docker
+        .inspect_registry_image(image_ref, None)
+        .await
+        .map_err(|e| updates::registry_error(&e.to_string()))?;
+    let digest = info
+        .descriptor
+        .digest
+        .ok_or("The registry returned no digest")?;
+    if let Ok(mut c) = cache.lock() {
+        c.insert(image_ref.to_string(), (Instant::now(), digest.clone()));
+    }
+    Ok(digest)
+}
+
+/// What is wrong with a container after an update; `None` if it is fine.
+/// One-shot containers that exited with code 0 are fine.
+fn container_problem(c: &ContainerInspectResponse) -> Option<String> {
+    let st = c.state.as_ref()?;
+    let health = st
+        .health
+        .as_ref()
+        .and_then(|h| h.status)
+        .map(|s| s.to_string());
+    let exit = st.exit_code.unwrap_or(0);
+    let restarts = c.restart_count.unwrap_or(0);
+    let problem = if st.restarting == Some(true) {
+        format!("restarting (exit code {exit})")
+    } else if st.oom_killed == Some(true) {
+        "killed for lack of memory (OOM)".to_string()
+    } else if restarts > 0 && st.running == Some(true) {
+        format!("crashed and was restarted {restarts} times")
+    } else if restarts > 0 {
+        format!("crashed {restarts} times, last exit code {exit}")
+    } else if health.as_deref() == Some("unhealthy") {
+        "unhealthy".to_string()
+    } else if st.running != Some(true) && exit != 0 {
+        format!("exited with code {exit}")
+    } else {
+        return None;
+    };
+    Some(format!("{}: {problem}", name_of(c)))
 }
 
 fn client_addr(ctx: &RequestContext<RoleServer>) -> String {
@@ -1242,6 +1357,138 @@ impl ComposeMcp {
             "host_network_containers": host_net,
         }))
     }
+
+    /// Which running images have a newer version in their registry. Compares the digest of
+    /// each container's image with the registry (public images only; registry answers are
+    /// reused for 30 minutes). Apply updates per project with compose_update.
+    #[tool(annotations(read_only_hint = true))]
+    async fn compose_check_updates(
+        &self,
+        Parameters(p): Parameters<CheckUpdatesParams>,
+    ) -> ToolResult {
+        let containers = self.inspect_containers(p.project.as_deref()).await?;
+        if containers.is_empty() {
+            return Err(match p.project {
+                Some(proj) => format!("Project '{proj}' has no containers"),
+                None => "No containers found".into(),
+            });
+        }
+
+        // One registry lookup per image reference, a few at a time.
+        let refs: Vec<String> = containers
+            .iter()
+            .filter_map(image_ref_of)
+            .filter(|r| !updates::is_pinned(r))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let lookups: Vec<_> = refs
+            .iter()
+            .cloned()
+            .map(|r| {
+                let (docker, cache) = (self.docker.clone(), self.digest_cache.clone());
+                let refresh = p.refresh;
+                async move {
+                    let remote = remote_digest(&docker, &cache, &r, refresh).await;
+                    let tagged = docker
+                        .inspect_image(&r, None::<InspectImageOptions>)
+                        .await
+                        .ok()
+                        .and_then(|i| i.repo_digests)
+                        .unwrap_or_default();
+                    (r, (remote, tagged))
+                }
+            })
+            .collect();
+        let remote: HashMap<String, (Result<String, String>, Vec<String>)> =
+            futures::stream::iter(lookups)
+                .buffer_unordered(4)
+                .collect()
+                .await;
+
+        // Digests of the images the containers actually run.
+        let ids: HashSet<String> = containers.iter().filter_map(|c| c.image.clone()).collect();
+        let running: HashMap<String, Vec<String>> = join_all(ids.into_iter().map(|id| {
+            let docker = self.docker.clone();
+            async move {
+                let d = docker
+                    .inspect_image(&id, None::<InspectImageOptions>)
+                    .await
+                    .ok()
+                    .and_then(|i| i.repo_digests)
+                    .unwrap_or_default();
+                (id, d)
+            }
+        }))
+        .await
+        .into_iter()
+        .collect();
+
+        let mut rows = Vec::new();
+        let mut current = Vec::new();
+        for c in &containers {
+            let Some(image) = image_ref_of(c) else {
+                continue;
+            };
+            let project = label_of(c, "com.docker.compose.project");
+            let service = label_of(c, "com.docker.compose.service");
+            let (status, error) = if updates::is_pinned(&image) {
+                (Status::Pinned, None)
+            } else {
+                match remote.get(&image) {
+                    Some((Ok(digest), tagged)) => {
+                        let run = c
+                            .image
+                            .as_ref()
+                            .and_then(|id| running.get(id))
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        (updates::classify(run, tagged, digest), None)
+                    }
+                    Some((Err(e), _)) => (Status::Unknown, Some(e.clone())),
+                    None => (Status::Unknown, None),
+                }
+            };
+            if status == Status::UpToDate {
+                current.push(format!("{} ({image})", name_of(c)));
+                continue;
+            }
+            let is_me = self.me.project.is_some()
+                && project == self.me.project
+                && service == self.me.service;
+            let note = match status {
+                Status::UpdatePulled => {
+                    Some("already pulled: compose_update recreates the container")
+                }
+                Status::UpdateAvailable if is_me => {
+                    Some("compose-mcp itself: update it outside compose-mcp")
+                }
+                _ => None,
+            };
+            rows.push(without_nulls(json!({
+                "container": name_of(c),
+                "project": project,
+                "service": service,
+                "image": image,
+                "status": status,
+                "error": error,
+                "note": note,
+            })));
+        }
+        let available = rows
+            .iter()
+            .filter(|r| r["status"] == "update_available" || r["status"] == "update_pulled")
+            .count();
+        to_json(&json!({
+            "summary": format!(
+                "{available} of {} containers can be updated ({} images checked)",
+                containers.len(),
+                refs.len()
+            ),
+            "results": rows,
+            "up_to_date": current,
+        }))
+    }
 }
 
 // ---------- Tools: granted files ----------
@@ -1335,6 +1582,101 @@ impl ComposeMcp {
 // ---------- Tools: operate ----------
 
 impl ComposeMcp {
+    /// Inspect all containers, or those of one compose project (without one-off containers
+    /// from `compose run`).
+    async fn inspect_containers(
+        &self,
+        project: Option<&str>,
+    ) -> Result<Vec<ContainerInspectResponse>, String> {
+        let filters = project.map(|p| {
+            HashMap::from([(
+                "label".to_string(),
+                vec![format!("com.docker.compose.project={p}")],
+            )])
+        });
+        let list = self
+            .docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                filters,
+                ..Default::default()
+            }))
+            .await
+            .map_err(derr)?;
+        let docker = self.docker.clone();
+        let inspected = join_all(list.into_iter().filter_map(|c| c.id).map(|id| {
+            let docker = docker.clone();
+            async move { docker.inspect_container(&id, None).await.ok() }
+        }))
+        .await;
+        Ok(inspected
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                label_of(c, "com.docker.compose.oneoff")
+                    .is_none_or(|v| !v.eq_ignore_ascii_case("true"))
+            })
+            .collect())
+    }
+
+    /// Point an image reference ("nginx:alpine") at an image ID.
+    async fn tag_image(&self, id: &str, image_ref: &str) -> Result<(), String> {
+        let (repo, tag) = split_image(image_ref);
+        self.docker
+            .tag_image(
+                id,
+                Some(TagImageOptions {
+                    repo: Some(repo),
+                    tag: Some(tag),
+                }),
+            )
+            .await
+            .map_err(derr)
+    }
+
+    /// `compose up -d --pull never` for some services, optionally waiting for them.
+    async fn up_services(
+        &self,
+        proj: &ComposeProject,
+        services: &[String],
+        wait: bool,
+    ) -> Result<RunOutput, String> {
+        let mut args = vec![
+            "up".to_string(),
+            "-d".into(),
+            "--pull".into(),
+            "never".into(),
+        ];
+        if wait {
+            args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
+        }
+        args.extend(services.iter().cloned());
+        self.compose.run(proj, &args).await
+    }
+
+    /// Watch services for a while; returns what went wrong.
+    async fn verify_services(&self, project: &str, services: &[String], secs: u32) -> Vec<String> {
+        if secs > 0 {
+            tokio::time::sleep(Duration::from_secs(secs.into())).await;
+        }
+        let containers = match self.inspect_containers(Some(project)).await {
+            Ok(c) => c,
+            Err(e) => return vec![format!("could not check the containers: {e}")],
+        };
+        let mut problems = Vec::new();
+        for svc in services {
+            let mine: Vec<&ContainerInspectResponse> = containers
+                .iter()
+                .filter(|c| label_of(c, "com.docker.compose.service").as_ref() == Some(svc))
+                .collect();
+            if mine.is_empty() {
+                problems.push(format!("{svc}: no container"));
+            }
+            problems.extend(mine.into_iter().filter_map(container_problem));
+        }
+        problems
+    }
+
     /// Host ports the resolved compose model wants that collide with each other or with
     /// running containers of other projects.
     async fn port_conflicts(
@@ -1571,6 +1913,280 @@ impl ComposeMcp {
     #[tool(annotations(destructive_hint = false))]
     async fn compose_pull(&self, Parameters(p): Parameters<ProjectServices>) -> ToolResult {
         self.simple_compose("pull", p, false).await
+    }
+
+    /// Update a project to the newest images, safely: pull, recreate only the services whose
+    /// image changed, wait until they run (healthy), watch them for verify_seconds, and roll
+    /// back to the previous images automatically if anything fails. The previous image of
+    /// each updated service is kept (tag compose-mcp-prev-…) for compose_rollback.
+    #[tool(annotations(destructive_hint = false))]
+    async fn compose_update(&self, Parameters(p): Parameters<ComposeUpdateParams>) -> ToolResult {
+        check_services(&p.services)?;
+        let proj = self.compose.managed_project(&p.project).await?;
+        self.guard_self_project(&proj, &p.services, "compose update")?;
+        let wait = p.wait.unwrap_or(true);
+        let verify = p.verify_seconds.unwrap_or(15).min(300);
+
+        // Images the services run now: service → (image reference, image ID).
+        let before: BTreeMap<String, (String, String)> = self
+            .inspect_containers(Some(&proj.name))
+            .await?
+            .iter()
+            .filter_map(|c| {
+                let svc = label_of(c, "com.docker.compose.service")?;
+                let image = image_ref_of(c)?;
+                let id = c.image.clone()?;
+                (p.services.is_empty() || p.services.contains(&svc)).then_some((svc, (image, id)))
+            })
+            .collect();
+        if before.is_empty() {
+            return Err(format!(
+                "'{}' has no containers to update yet – start it with compose_up",
+                proj.name
+            ));
+        }
+
+        let mut pull = vec!["pull".to_string()];
+        pull.extend(p.services.iter().cloned());
+        let out = self.compose.run(&proj, &pull).await?;
+        if !out.success {
+            return Err(format!(
+                "✘ Pull failed, nothing was changed:\n{}",
+                out.output
+            ));
+        }
+
+        // Which services now have a different image under their reference?
+        // (service, reference, old ID, new ID)
+        let mut changed: Vec<(String, String, String, String)> = Vec::new();
+        for (svc, (image, old)) in &before {
+            if updates::is_pinned(image) {
+                continue;
+            }
+            if let Ok(img) = self
+                .docker
+                .inspect_image(image, None::<InspectImageOptions>)
+                .await
+                && let Some(new) = img.id
+                && &new != old
+            {
+                changed.push((svc.clone(), image.clone(), old.clone(), new));
+            }
+        }
+        if changed.is_empty() {
+            return Ok(format!(
+                "✔ '{}' is up to date: no newer images, nothing was restarted.",
+                proj.name
+            ));
+        }
+
+        // Keep the previous images under a tag of their own (for compose_rollback; it also
+        // protects them from image_prune).
+        // What the keep tags pointed to before: a failed update restores them, so the
+        // version kept by an earlier successful update stays available.
+        let mut notes = Vec::new();
+        let mut kept_before: Vec<(String, Option<String>)> = Vec::new();
+        for (svc, image, old, _) in &changed {
+            let (repo, _) = split_image(image);
+            let keep = format!("{repo}:{}", updates::prev_tag(&proj.name, svc));
+            let earlier = self
+                .docker
+                .inspect_image(&keep, None::<InspectImageOptions>)
+                .await
+                .ok()
+                .and_then(|i| i.id);
+            match self.tag_image(old, &keep).await {
+                Ok(()) => kept_before.push((keep, earlier)),
+                Err(e) => notes.push(format!("⚠ {svc}: previous image not kept ({e})")),
+            }
+        }
+
+        let services: Vec<String> = changed.iter().map(|c| c.0.clone()).collect();
+        let summary = changed
+            .iter()
+            .map(|(svc, image, old, new)| {
+                format!("{svc} ({image}: {} → {})", short_id(old), short_id(new))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let up = self.up_services(&proj, &services, wait).await?;
+        let failure = if !up.success {
+            let last = up
+                .output
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("no output");
+            Some(format!("compose up failed: {last}"))
+        } else {
+            let problems = self.verify_services(&proj.name, &services, verify).await;
+            (!problems.is_empty()).then(|| {
+                format!(
+                    "the updated containers did not run cleanly for {verify}s:\n- {}",
+                    problems.join("\n- ")
+                )
+            })
+        };
+
+        let Some(reason) = failure else {
+            let mut msg = format!(
+                "✔ '{}' updated: {summary}. The updated containers ran fine for {verify}s.\n\
+                 The previous images are kept; compose_rollback switches back to them.",
+                proj.name
+            );
+            for n in notes {
+                msg.push_str(&format!("\n{n}"));
+            }
+            return Ok(msg);
+        };
+
+        // Roll back: point the references at the old images again and recreate.
+        let mut tag_errors = Vec::new();
+        for (svc, image, old, _) in &changed {
+            if let Err(e) = self.tag_image(old, image).await {
+                tag_errors.push(format!("{svc}: {e}"));
+            }
+        }
+        for (keep, earlier) in &kept_before {
+            let _ = match earlier {
+                Some(id) => self.tag_image(id, keep).await,
+                None => self
+                    .docker
+                    .remove_image(
+                        keep,
+                        Some(RemoveImageOptions {
+                            noprune: true,
+                            ..Default::default()
+                        }),
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(derr),
+            };
+        }
+        let back = self.up_services(&proj, &services, wait).await;
+        let rollback = match back {
+            Ok(o) if o.success && tag_errors.is_empty() => {
+                let problems = self.verify_services(&proj.name, &services, 0).await;
+                if problems.is_empty() {
+                    "↩ Rolled back to the previous images; the containers run again. The \
+                     failed version is still the newest in the registry, so \
+                     compose_check_updates keeps offering it: pin the working version in the \
+                     compose file, or wait for a fixed release."
+                        .to_string()
+                } else {
+                    format!(
+                        "↩ Rolled back to the previous images, but there are still problems:\n- {}",
+                        problems.join("\n- ")
+                    )
+                }
+            }
+            Ok(o) => format!(
+                "✘ The rollback failed too{}:\n{}",
+                if tag_errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", tag_errors.join("; "))
+                },
+                o.output
+            ),
+            Err(e) => format!("✘ The rollback failed too: {e}"),
+        };
+        Err(format!(
+            "✘ Update of '{}' failed: {reason}\nTried: {summary}\n{rollback}\n\n\
+             Output of the update:\n{}",
+            proj.name, up.output
+        ))
+    }
+
+    /// Switch services back to the image they ran before the last compose_update. The image
+    /// replaced now is kept in its place, so calling compose_rollback again switches forward.
+    /// To stay on the old version, pin it in the compose file; otherwise the next update
+    /// brings the new one back.
+    #[tool(annotations(destructive_hint = false))]
+    async fn compose_rollback(&self, Parameters(p): Parameters<ProjectServices>) -> ToolResult {
+        check_services(&p.services)?;
+        let proj = self.compose.managed_project(&p.project).await?;
+        self.guard_self_project(&proj, &p.services, "compose rollback")?;
+
+        // service → (image reference, current ID, previous reference, previous ID)
+        let mut swaps: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+        let mut already = Vec::new();
+        for c in self.inspect_containers(Some(&proj.name)).await? {
+            let (Some(svc), Some(image), Some(current)) = (
+                label_of(&c, "com.docker.compose.service"),
+                image_ref_of(&c),
+                c.image.clone(),
+            ) else {
+                continue;
+            };
+            if (!p.services.is_empty() && !p.services.contains(&svc))
+                || updates::is_pinned(&image)
+                || swaps.contains_key(&svc)
+            {
+                continue;
+            }
+            let (repo, _) = split_image(&image);
+            let prev_ref = format!("{repo}:{}", updates::prev_tag(&proj.name, &svc));
+            if let Ok(prev) = self
+                .docker
+                .inspect_image(&prev_ref, None::<InspectImageOptions>)
+                .await
+                && let Some(prev_id) = prev.id
+            {
+                if prev_id == current {
+                    already.push(svc);
+                } else {
+                    swaps.insert(svc, (image, current, prev_ref, prev_id));
+                }
+            }
+        }
+        if swaps.is_empty() && !already.is_empty() {
+            return Err(format!(
+                "{} already run(s) the kept previous image – nothing to switch.",
+                already.join(", ")
+            ));
+        }
+        if swaps.is_empty() {
+            return Err(format!(
+                "No previous image recorded for '{}'{} – compose_update keeps one for each \
+                 service it updates.",
+                proj.name,
+                if p.services.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", p.services.join(", "))
+                }
+            ));
+        }
+        for (image, current, prev_ref, prev_id) in swaps.values() {
+            self.tag_image(current, prev_ref).await?;
+            self.tag_image(prev_id, image).await?;
+        }
+        let services: Vec<String> = swaps.keys().cloned().collect();
+        let summary = swaps
+            .iter()
+            .map(|(svc, (image, cur, _, prev))| {
+                format!("{svc} ({image}: {} → {})", short_id(cur), short_id(prev))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let out = self.up_services(&proj, &services, true).await?;
+        if out.success {
+            Ok(format!(
+                "↩ '{}' switched to the kept images: {summary}.\nThe replaced images are \
+                 kept in turn, so compose_rollback again switches back. Pin the version in the \
+                 compose file to stay on this one.",
+                proj.name
+            ))
+        } else {
+            Err(format!(
+                "✘ Rollback of '{}' ({summary}) failed to start:\n{}",
+                proj.name, out.output
+            ))
+        }
     }
 }
 
@@ -1914,6 +2530,7 @@ impl ComposeMcp {
             me,
             tool_router: router,
             prompt_router: prompts,
+            digest_cache: Arc::default(),
         }
     }
 
@@ -1988,9 +2605,15 @@ impl ServerHandler for ComposeMcp {
                  compose_env_keys shows which .env variables exist (names only). \
                  Keep log output small with tail/since/grep. \
                  For \"what happened\" questions use docker_events; for free ports port_list; \
-                 for disk space disk_usage.{}{}",
+                 for disk space disk_usage; for image updates compose_check_updates.{}{}{}",
             self.cfg.tier.as_str(),
             fmt_roots(self.compose.roots()),
+            if self.cfg.tier >= Tier::Operate {
+                " Apply image updates with compose_update (it rolls back by itself if the new \
+                 version fails), not with compose_pull + compose_up."
+            } else {
+                ""
+            },
             if self.cfg.tier >= Tier::Admin {
                 " Secrets belong in .env, never in a compose file: reference them as ${VAR} \
                      and create them with compose_env_set generate=true."

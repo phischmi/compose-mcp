@@ -8,6 +8,7 @@ Made to run locally on a home server or NAS and to be used from Claude Code and 
 - **Compose:** full support through the bundled official `docker-compose`
 - **Guarded:** permission tiers, socket proxy, path guard, protection against shutting itself down
 - **Extra files:** grant single files or directories, e.g. your Traefik configuration
+- **Updates:** checks registries for newer images and updates with an automatic rollback
 - **Audit log:** every change is logged with client, arguments and a diff of written files
 - **Prompts:** ready-made workflows such as a health check or setting up a new stack
 
@@ -15,8 +16,8 @@ Made to run locally on a home server or NAS and to be used from Claude Code and 
 
 | Tier | Tools |
 |---|---|
-| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss), `docker_events` (crashes, restarts, OOM kills, health changes), `disk_usage` (free space, images/volumes/containers/build cache, reclaimable), `port_list` (host ports in use); with granted paths: `file_list`, `file_read` |
-| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (checks host ports first, waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull` |
+| `read` | `docker_info`, `container_list`, `container_inspect` (env values redacted), `container_logs` (tail/since/grep), `container_stats`, `image_list`, `network_list`, `volume_list`, `compose_list_projects`, `compose_ps`, `compose_logs`, `compose_read_file`, `compose_env_keys` (names in `.env`, never values, plus variables the compose files miss), `docker_events` (crashes, restarts, OOM kills, health changes), `disk_usage` (free space, images/volumes/containers/build cache, reclaimable), `port_list` (host ports in use), `compose_check_updates` (newer images in the registry); with granted paths: `file_list`, `file_read` |
+| `operate` | + `container_start/stop/restart`, `image_pull`, `compose_up` (checks host ports first, waits for healthy, `wait: false` for one-shot jobs), `compose_down`, `compose_restart/stop/start/pull`, `compose_update` (update with automatic rollback), `compose_rollback` |
 | `admin` | + `compose_write_file` (validated with `compose config`, checks host ports, shows a diff, keeps a `.bak`, can deploy right away), `compose_env_set` (sets or generates `.env` values without showing them), `container_remove`, `image_remove`, `image_prune`, `docker_prune` (stopped containers, unused networks or volumes), `compose_down` with `remove_volumes`; with write grants: `file_write` (shows a diff, keeps a `.bak`) |
 
 Each tier includes the ones before it. Tools of higher tiers are not offered at all.
@@ -36,6 +37,33 @@ Docker are known: ports the host itself uses (NAS web interface, SSH, SMB) and c
 **Disk usage** needs `SYSTEM: 1` in the socket proxy (only `/system/df`, read-only) for exact
 numbers. Without it, `disk_usage` shows free space and an estimate from the image list.
 
+## Updates
+
+- **`compose_check_updates`** compares the image each container runs with the newest one in
+  its registry. Results: `up_to_date`, `update_available`, `update_pulled` (newer image
+  already pulled, container not recreated yet), `pinned` (`image@sha256:…`, never updated),
+  `local_image` (built or loaded locally) and `unknown` (with the reason).
+- **`compose_update`** updates one project: it pulls, recreates only the services whose image
+  changed, waits until they run (healthy), and watches them for `verify_seconds` (default 15).
+  If compose fails, or a container crashes, restarts or turns unhealthy in that time, it rolls
+  back to the previous images by itself.
+- **`compose_rollback`** switches services back to the image they ran before the last
+  successful update, e.g. when a problem shows up only later. Calling it again switches
+  forward. To stay on the old version, pin it in the compose file; otherwise the next update
+  brings the new one back.
+
+Good to know:
+
+- The previous image of each updated service is kept under the tag
+  `<image>:compose-mcp-prev-<project>-<service>` (one per service; `image_prune` with
+  `all_unused` removes it). A failed update leaves the earlier kept image untouched.
+- Only public images can be checked: compose-mcp has no registry credentials.
+- Every check asks the registry once per image, and Docker Hub counts that against its pull
+  limit for anonymous users. Answers are therefore reused for 30 minutes (`refresh: true`
+  asks again).
+- compose-mcp does not update itself: run `docker compose pull && docker compose up -d` for
+  it by hand.
+
 ## Prompts
 
 compose-mcp offers MCP prompts: ready-made workflows you pick in the client (in Claude Code
@@ -45,6 +73,7 @@ they appear as slash commands, e.g. `/mcp__compose-mcp__health_check`).
 |---|---|---|
 | `health_check` | all | Looks for unhealthy, crashing or restarting containers, OOM kills and low disk space, and reports problems with causes and fixes |
 | `troubleshoot` | all | Finds out why a project or container misbehaves (`target`, optional `symptom`) |
+| `updates` | all | Checks for image updates and, after your OK, updates project by project with `compose_update` (read tier: only reports) |
 | `cleanup` | all | Shows what takes up disk space and proposes a cleanup; cleans up after your OK in the admin tier |
 | `new_stack` | admin | Sets up a new stack (`app`, optional `notes`) in the style of your existing ones, with generated secrets in `.env` |
 
@@ -163,7 +192,7 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 - **LAN only:** Requests from addresses outside `COMPOSE_MCP_ALLOWED_NETS` get a 403, before the token is checked. The port only listens on `BIND_IP`. Requests with an `Origin` header (browsers) are rejected.
 - **Token:** HTTP does not start without a token. Do not expose the port through a reverse proxy.
 - **Container:** runs as a regular user, without capabilities (`cap_drop: ALL`), with `no-new-privileges` and a read-only filesystem. The socket proxy sits in an internal network without internet access.
-- **Socket proxy:** blocks `exec`, `build`, swarm and secrets. `SYSTEM: 1` only opens `/system/df` (disk usage, read-only). For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
+- **Socket proxy:** blocks `exec`, `build`, swarm and secrets. `DISTRIBUTION: 1` lets the Docker engine look up image digests in registries (update check). `SYSTEM: 1` only opens `/system/df` (disk usage, read-only). For `read`, set `POST: 0` so the API is read-only at the proxy level, too.
 - **Limit of the proxy:** Whoever may create containers (`operate`/`admin` with compose) is effectively root on the host. A compose file can mount `/` or set `privileged: true`. So `admin` means "Claude may do anything".
 - **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read; `compose_env_set` (admin) can only write single variables into it.
 - **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`: `compose_env_keys` only shows the names.
@@ -177,11 +206,11 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 Bump the version in `Cargo.toml`, commit, then push a tag (or publish a GitHub release with that tag):
 
 ```bash
-git tag v0.2.0 && git push origin v0.2.0
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
-The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.2.0`,
-`:0.2` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
+The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.3.0`,
+`:0.3` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
 version in `Cargo.toml`, the build fails.
 
 ## License

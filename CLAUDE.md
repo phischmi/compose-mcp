@@ -12,7 +12,8 @@ reachable from outside. The repository is public (MIT license); images are built
 - `src/server.rs`: all tools with `#[tool_router]`, one router per tier (`read_router`, `operate_router`, `admin_router`), self-protection (`SelfInfo`), `call_tool` wrapper for the audit log
 - `src/compose.rs`: project discovery (compose labels plus a filesystem scan of the roots; single projects are looked up by label filter first), path guard, running the bundled `docker-compose` binary, `compose config --format json` for internal checks, `.env` writing
 - `src/ports.rs`: host ports in use (from container summaries), ports a project wants (from the resolved compose model), conflict detection
-- `src/prompts.rs`: MCP prompts (`health_check`, `troubleshoot`, `cleanup`; `new_stack` admin only)
+- `src/prompts.rs`: MCP prompts (`health_check`, `troubleshoot`, `updates`, `cleanup`; `new_stack` admin only)
+- `src/updates.rs`: update states, digest comparison, keep-tag names, registry error texts
 - `src/audit.rs`: audit records (tracing target `audit`), argument sanitizing
 - `src/files.rs`: granted extra files (`COMPOSE_MCP_READ_PATHS`/`COMPOSE_MCP_WRITE_PATHS`): path guard, secret-name denylist, listing
 - `src/util.rs`: output truncation, env value redaction, formatting, UTC time without chrono, line diff
@@ -34,6 +35,8 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - `docker_events`: Docker keeps only the last 256 events in memory (health-check execs add three per probe, so that is often only minutes). Container state from inspect (start/finish, exit code, restart count, OOM, health) is therefore the primary source; events are read in full once and filtered locally, which also shows how far back the buffer reaches.
 - Audit log: every non-read-only tool call is logged (target `audit`) with client IP (from axum `ConnectInfo` in the rmcp request parts; "stdio" otherwise), arguments (`content` → size, `value` → `***`), duration and outcome. File writes add a diff record. No audit file: the container is read-only, the log goes to `docker logs`.
 - `disk_usage` uses `/system/df` (needs `SYSTEM: 1` in the proxy, only that endpoint exists under `/system`); without it, a fallback from the image list. Filesystem stats via `libc::statvfs` on the compose roots.
+- Updates: `compose_check_updates` compares the registry digest (`/distribution/…/json` through the engine, `DISTRIBUTION: 1`) with the `RepoDigests` of the image the container runs (from inspect, `Config.Image` is the reference; works with the containerd image store too). The distribution endpoint fetches the manifest, which counts against Docker Hub's anonymous pull limit, so digests are cached for 30 minutes in memory (`refresh` bypasses). No registry credentials, public images only; no own HTTPS client (would need a TLS crate).
+- `compose_update`: record service → (reference, image ID), `compose pull`, find services whose reference now points to another ID, tag the old ID as `<repo>:compose-mcp-prev-<project>-<service>`, `up -d --pull never --wait` only those services, then watch them for `verify_seconds` (restarting, restart count > 0, OOM, unhealthy, exited ≠ 0). On failure: tag the old IDs back to the references, restore the keep tags to what they pointed to before (so a failed update never loses the version kept by a successful one), `up` again. `compose_rollback` swaps reference and keep tag, so calling it twice switches back. Both refuse to touch compose-mcp itself.
 - docker-compose runs with a cleared environment (only `PATH`, `HOME`, `TZ`, `DOCKER_*`), so compose files cannot interpolate `COMPOSE_MCP_TOKEN`.
 - Down/stop/restart/remove/force-recreate on our own container or service are refused.
 - Service names starting with `-` are rejected (otherwise flags such as `--follow` could reach docker-compose as arguments).
@@ -44,6 +47,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 ## Status
 
 - Tested against Docker Engine 29.9 and Compose v5.7: all tools, path guard, self-protection, healthcheck.
+- `compose_check_updates`, `compose_update` (success, nothing new, crash after start, unhealthy, first and later updates) and `compose_rollback` tested with a local registry, directly and behind `linuxserver/socket-proxy` (December 2026).
 - `docker_events`, `disk_usage` (with and without `SYSTEM`), `port_list`, port check, `compose_env_set`, `docker_prune`, prompts and audit log tested against Docker 29.9 and behind `linuxserver/socket-proxy` (December 2026).
 - Image build (amd64 and arm64) and the full stack behind `linuxserver/socket-proxy` are tested (December 2026).
   The proxy needs `ALLOW_LOGS: 1` (otherwise logs get a 403) and `DISABLE_IPV6: 1` (hosts without IPv6 in containers).
@@ -55,7 +59,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Verify the deployment on the NAS with the ghcr.io image
 - Verify the Traefik grants on the NAS
 - Maybe `compose_exec` (requires `EXEC: 1` in the proxy, admin tier only)
-- For other users: update check via registry digests (`DISTRIBUTION` is already allowed in the proxy) and update with rollback to the previous image IDs
+- Maybe registry credentials for private images (`X-Registry-Auth` on the distribution lookup and the pull)
 
 ## Commands
 

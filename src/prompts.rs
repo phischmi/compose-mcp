@@ -78,6 +78,30 @@ impl ComposeMcp {
         ))
     }
 
+    /// Check all containers for newer images and update them safely, one project at a time.
+    #[prompt(name = "updates")]
+    async fn updates(&self) -> GetPromptResult {
+        let act = if self.cfg.tier >= Tier::Operate {
+            "3. Ask me which projects to update. Then update them one at a time with \
+             compose_update: it pulls, recreates only what changed, watches the containers and \
+             rolls back by itself if the new version fails. Do not use compose_pull + \
+             compose_up for this.\n\
+             4. Report per project: updated, already current, or rolled back with the reason \
+             (look at the logs of a failed update with compose_logs). If I am unhappy with an \
+             update later, compose_rollback switches back."
+        } else {
+            "3. compose-mcp runs in the read tier, so do not update anything: tell me which \
+             projects have updates."
+        };
+        user(format!(
+            "Check my Docker host for image updates.\n\n\
+             1. compose_check_updates. If the registry rate limit is hit, say so and stop.\n\
+             2. List the projects with updates (update_available or update_pulled), with \
+             their images. Mention images that could not be checked, briefly.\n\
+             {act}"
+        ))
+    }
+
     /// Find what takes up disk space and propose a cleanup.
     #[prompt(name = "cleanup")]
     async fn cleanup(&self) -> GetPromptResult {

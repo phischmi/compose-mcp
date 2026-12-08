@@ -12,6 +12,7 @@ mod files;
 mod ports;
 mod prompts;
 mod server;
+mod updates;
 mod util;
 
 use std::{net::SocketAddr, sync::Arc};

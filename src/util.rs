@@ -6,11 +6,7 @@ pub fn truncate_tail(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let mut start = s.len() - max;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    let cut = &s[start..];
+    let cut = &s[s.ceil_char_boundary(s.len() - max)..];
     let cut = cut.find('\n').map(|i| &cut[i + 1..]).unwrap_or(cut);
     format!("[… {} bytes truncated …]\n{cut}", s.len() - cut.len())
 }

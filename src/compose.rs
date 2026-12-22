@@ -8,15 +8,40 @@ use std::{
     sync::Arc,
 };
 
-use bollard::{Docker, query_parameters::ListContainersOptions};
+use bollard::{Docker, models::ContainerSummary, query_parameters::ListContainersOptions};
 use serde::Serialize;
 use tokio::process::Command;
 
 use crate::{config::Config, util::truncate_tail};
 
-const LABEL_PROJECT: &str = "com.docker.compose.project";
+pub const LABEL_PROJECT: &str = "com.docker.compose.project";
+pub const LABEL_SERVICE: &str = "com.docker.compose.service";
+pub const LABEL_ONEOFF: &str = "com.docker.compose.oneoff";
 const LABEL_WORKDIR: &str = "com.docker.compose.project.working_dir";
 const LABEL_FILES: &str = "com.docker.compose.project.config_files";
+
+/// Containers of one compose project or of the whole host; `all` includes stopped ones.
+pub async fn list_containers(
+    docker: &Docker,
+    all: bool,
+    project: Option<&str>,
+) -> Result<Vec<ContainerSummary>, String> {
+    let filters =
+        project.map(|p| HashMap::from([("label".into(), vec![format!("{LABEL_PROJECT}={p}")])]));
+    docker
+        .list_containers(Some(ListContainersOptions {
+            all,
+            filters,
+            ..Default::default()
+        }))
+        .await
+        .map_err(|e| format!("Docker API: {e}"))
+}
+
+/// Name of a listed container, without Docker's leading slash.
+pub fn summary_name(c: &ContainerSummary) -> Option<&str> {
+    Some(c.names.as_ref()?.first()?.trim_start_matches('/'))
+}
 
 /// File names that may be read/written as a compose file.
 pub fn is_compose_filename(name: &str) -> bool {
@@ -60,7 +85,7 @@ pub struct ComposeProject {
 #[derive(Clone)]
 pub struct Compose {
     cfg: Arc<Config>,
-    docker: Arc<Docker>,
+    docker: Docker,
 }
 
 pub struct RunOutput {
@@ -70,7 +95,7 @@ pub struct RunOutput {
 }
 
 impl Compose {
-    pub fn new(cfg: Arc<Config>, docker: Arc<Docker>) -> Self {
+    pub fn new(cfg: Arc<Config>, docker: Docker) -> Self {
         Self { cfg, docker }
     }
 
@@ -90,14 +115,7 @@ impl Compose {
     pub async fn discover(&self) -> Result<Vec<ComposeProject>, String> {
         let mut projects: BTreeMap<String, ComposeProject> = BTreeMap::new();
 
-        let containers = self
-            .docker
-            .list_containers(Some(ListContainersOptions {
-                all: true,
-                ..Default::default()
-            }))
-            .await
-            .map_err(|e| format!("Docker API: {e}"))?;
+        let containers = list_containers(&self.docker, true, None).await?;
 
         for c in containers {
             let Some(labels) = c.labels else { continue };
@@ -176,17 +194,7 @@ impl Compose {
     /// Fast path: find a project by its containers' labels only (one API call, no
     /// filesystem scan). `None` if there is no container with complete labels.
     async fn project_by_labels(&self, name: &str) -> Result<Option<ComposeProject>, String> {
-        let filters =
-            HashMap::from([("label".to_string(), vec![format!("{LABEL_PROJECT}={name}")])]);
-        let containers = self
-            .docker
-            .list_containers(Some(ListContainersOptions {
-                all: true,
-                filters: Some(filters),
-                ..Default::default()
-            }))
-            .await
-            .map_err(|e| format!("Docker API: {e}"))?;
+        let containers = list_containers(&self.docker, true, Some(name)).await?;
         let Some(labels) = containers.iter().find_map(|c| c.labels.as_ref()) else {
             return Ok(None);
         };
@@ -220,75 +228,28 @@ impl Compose {
         Ok(p)
     }
 
+    /// `docker-compose` with the options every call needs.
+    fn command(&self, project_dir: &Path) -> Command {
+        let mut cmd = Command::new(&self.cfg.compose_bin);
+        cmd.args(["--ansi", "never", "--project-directory"])
+            .arg(project_dir);
+        cmd
+    }
+
     /// Run `docker-compose` for a project.
     pub async fn run(
         &self,
         project: &ComposeProject,
         args: &[String],
     ) -> Result<RunOutput, String> {
-        let mut cmd = Command::new(&self.cfg.compose_bin);
-        cmd.arg("--ansi")
-            .arg("never")
-            .arg("--progress")
-            .arg("plain")
-            .arg("--project-name")
-            .arg(&project.name)
-            .arg("--project-directory")
-            .arg(&project.working_dir);
+        let mut cmd = self.command(&project.working_dir);
+        cmd.args(["--progress", "plain", "--project-name"])
+            .arg(&project.name);
         for f in &project.config_files {
             cmd.arg("-f").arg(f);
         }
         cmd.args(args);
-        self.exec(cmd).await
-    }
-
-    /// Check syntax/schema of a compose file without starting anything.
-    pub async fn validate(&self, project_dir: &Path, file: &Path) -> Result<RunOutput, String> {
-        let mut cmd = Command::new(&self.cfg.compose_bin);
-        cmd.arg("--ansi")
-            .arg("never")
-            .arg("--project-directory")
-            .arg(project_dir)
-            .arg("-f")
-            .arg(file)
-            .arg("config")
-            .arg("--quiet");
-        self.exec(cmd).await
-    }
-
-    /// `compose config --format json` for a set of files: the fully resolved model
-    /// (interpolated with the project's `.env`). Only for internal checks – it contains
-    /// environment values and must never be returned to the client.
-    pub async fn config_json(
-        &self,
-        project_dir: &Path,
-        files: &[PathBuf],
-        project_name: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        let mut cmd = Command::new(&self.cfg.compose_bin);
-        cmd.arg("--ansi")
-            .arg("never")
-            .arg("--project-directory")
-            .arg(project_dir);
-        if let Some(name) = project_name {
-            cmd.arg("--project-name").arg(name);
-        }
-        for f in files {
-            cmd.arg("-f").arg(f);
-        }
-        cmd.arg("config").arg("--format").arg("json");
-        let out = self.exec_output(cmd).await?;
-        if !out.status.success() {
-            return Err(truncate_tail(
-                &String::from_utf8_lossy(&out.stderr),
-                self.cfg.max_output_bytes,
-            ));
-        }
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("compose config: {e}"))
-    }
-
-    async fn exec(&self, cmd: Command) -> Result<RunOutput, String> {
-        let out = self.exec_output(cmd).await?;
+        let out = self.exec(cmd).await?;
         let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
         let err = String::from_utf8_lossy(&out.stderr);
         if !err.trim().is_empty() {
@@ -304,7 +265,35 @@ impl Compose {
         })
     }
 
-    async fn exec_output(&self, mut cmd: Command) -> Result<std::process::Output, String> {
+    /// `compose config --format json` for a set of files: the fully resolved model
+    /// (interpolated with the project's `.env`). Fails with compose's error text if the
+    /// files are invalid. The model is only for internal checks – it contains
+    /// environment values and must never be returned to the client.
+    pub async fn config_json(
+        &self,
+        project_dir: &Path,
+        files: &[PathBuf],
+        project_name: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut cmd = self.command(project_dir);
+        if let Some(name) = project_name {
+            cmd.arg("--project-name").arg(name);
+        }
+        for f in files {
+            cmd.arg("-f").arg(f);
+        }
+        cmd.args(["config", "--format", "json"]);
+        let out = self.exec(cmd).await?;
+        if !out.status.success() {
+            return Err(truncate_tail(
+                &String::from_utf8_lossy(&out.stderr),
+                self.cfg.max_output_bytes,
+            ));
+        }
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("compose config: {e}"))
+    }
+
+    async fn exec(&self, mut cmd: Command) -> Result<std::process::Output, String> {
         // Only pass on what docker-compose needs: compose files must not be able to
         // interpolate compose-mcp's own settings such as ${COMPOSE_MCP_TOKEN}.
         cmd.env_clear();

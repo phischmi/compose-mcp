@@ -7,8 +7,8 @@
 use serde_json::{Map, Value};
 
 /// Arguments whose values are replaced: file contents by their size, values by "***".
-const CONTENT_KEYS: [&str; 1] = ["content"];
-const SECRET_KEYS: [&str; 1] = ["value"];
+const CONTENT_KEY: &str = "content";
+const SECRET_KEY: &str = "value";
 
 /// Arguments of a tool call as compact JSON, without file contents and secret values.
 pub fn sanitize_args(args: Option<&Map<String, Value>>) -> String {
@@ -17,10 +17,10 @@ pub fn sanitize_args(args: Option<&Map<String, Value>>) -> String {
     };
     let mut clean = Map::new();
     for (k, v) in args {
-        let v = if CONTENT_KEYS.contains(&k.as_str()) {
+        let v = if k == CONTENT_KEY {
             let len = v.as_str().map_or(0, str::len);
             Value::String(format!("<{len} bytes>"))
-        } else if SECRET_KEYS.contains(&k.as_str()) && !v.is_null() {
+        } else if k == SECRET_KEY && !v.is_null() {
             Value::String("***".into())
         } else {
             v.clone()
@@ -29,11 +29,7 @@ pub fn sanitize_args(args: Option<&Map<String, Value>>) -> String {
     }
     let s = Value::Object(clean).to_string();
     if s.len() > 1000 {
-        let mut end = 1000;
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…", &s[..end])
+        format!("{}…", &s[..s.floor_char_boundary(1000)])
     } else {
         s
     }
@@ -69,14 +65,8 @@ pub fn tool_call(client: &str, tool: &str, args: &str, ms: u64, failed: bool, ou
 
 /// Detail record for a written file: what changed, as a diff (one log line, newlines escaped).
 pub fn file_changed(tool: &str, path: &std::path::Path, diff: &crate::util::Diff) {
-    let mut text = diff.text.trim_end();
-    if text.len() > 8192 {
-        let mut end = 8192;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text = &text[..end];
-    }
+    let text = diff.text.trim_end();
+    let text = &text[..text.floor_char_boundary(8192)];
     tracing::info!(
         target: "audit",
         diff = text,

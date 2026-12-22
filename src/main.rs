@@ -62,8 +62,7 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = Arc::new(Config::from_env(stdio_mode)?);
-    let docker =
-        Arc::new(Docker::connect_with_defaults().context("Docker connection (DOCKER_HOST)")?);
+    let docker = Docker::connect_with_defaults().context("Docker connection (DOCKER_HOST)")?;
     let version = docker
         .version()
         .await
@@ -186,15 +185,12 @@ async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    #[cfg(unix)]
     let term = async {
         if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             s.recv().await;
         }
     };
-    #[cfg(not(unix))]
-    let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
@@ -211,9 +207,7 @@ async fn healthcheck() -> Result<()> {
         .await?;
     let mut buf = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(3), s.read_to_end(&mut buf)).await??;
-    if String::from_utf8_lossy(&buf).starts_with("HTTP/1.0 200")
-        || String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200")
-    {
+    if buf.starts_with(b"HTTP/1.0 200") || buf.starts_with(b"HTTP/1.1 200") {
         Ok(())
     } else {
         anyhow::bail!("unhealthy")

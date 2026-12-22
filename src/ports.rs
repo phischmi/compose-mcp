@@ -7,7 +7,7 @@ use bollard::models::ContainerSummary;
 use serde::Serialize;
 use serde_json::Value;
 
-const LABEL_PROJECT: &str = "com.docker.compose.project";
+use crate::compose::{LABEL_PROJECT, summary_name};
 
 /// One published host port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -50,12 +50,7 @@ impl HostPort {
 pub fn from_containers(containers: &[ContainerSummary]) -> Vec<HostPort> {
     let mut out: Vec<HostPort> = Vec::new();
     for c in containers {
-        let name = c
-            .names
-            .as_ref()
-            .and_then(|n| n.first())
-            .map(|n| n.trim_start_matches('/').to_string())
-            .unwrap_or_default();
+        let name = summary_name(c).unwrap_or_default();
         let project = c
             .labels
             .as_ref()
@@ -67,7 +62,7 @@ pub fn from_containers(containers: &[ContainerSummary]) -> Vec<HostPort> {
                 host_ip: p.ip.clone().unwrap_or_default(),
                 port,
                 protocol: p.typ.map(|t| t.to_string()).unwrap_or_else(|| "tcp".into()),
-                owner: name.clone(),
+                owner: name.to_string(),
                 project: project.clone(),
             };
             let dup = out.iter().any(|o| {

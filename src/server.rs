@@ -10,13 +10,13 @@ use axum::{extract::ConnectInfo, http::request::Parts};
 use bollard::{
     Docker,
     container::LogOutput,
-    models::{ContainerInspectResponse, ContainerStatsResponse, EventMessage},
+    models::{ContainerInspectResponse, ContainerStatsResponse, EventMessage, ImageInspect},
     query_parameters::{
         CreateImageOptions, DataUsageOptions, EventsOptions, InspectImageOptions,
-        ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions,
-        LogsOptions, PruneContainersOptions, PruneImagesOptions, PruneNetworksOptions,
-        PruneVolumesOptions, RemoveContainerOptions, RemoveImageOptions, RestartContainerOptions,
-        StartContainerOptions, StatsOptions, StopContainerOptions, TagImageOptions,
+        ListImagesOptions, ListNetworksOptions, ListVolumesOptions, LogsOptions,
+        PruneContainersOptions, PruneImagesOptions, PruneNetworksOptions, PruneVolumesOptions,
+        RemoveContainerOptions, RemoveImageOptions, RestartContainerOptions, StartContainerOptions,
+        StatsOptions, StopContainerOptions, TagImageOptions,
     },
 };
 use futures::{StreamExt, TryStreamExt, future::join_all};
@@ -40,7 +40,10 @@ use serde_json::{Value, json};
 
 use crate::{
     audit,
-    compose::{Compose, ComposeProject, RunOutput, fmt_roots, random_secret},
+    compose::{
+        Compose, ComposeProject, LABEL_ONEOFF, LABEL_PROJECT, LABEL_SERVICE, RunOutput, fmt_roots,
+        list_containers, random_secret, summary_name,
+    },
     config::{Config, Tier},
     files::Files,
     ports,
@@ -74,35 +77,39 @@ impl SelfInfo {
         Self {
             container_id: info.id,
             container_name: info.name.map(|n| n.trim_start_matches('/').to_string()),
-            project: labels.get("com.docker.compose.project").cloned(),
-            service: labels.get("com.docker.compose.service").cloned(),
+            project: labels.get(LABEL_PROJECT).cloned(),
+            service: labels.get(LABEL_SERVICE).cloned(),
         }
     }
 
     fn is_me(&self, container: &str) -> bool {
-        let c = container.trim_start_matches('/');
-        self.container_name.as_deref() == Some(c)
-            || self
-                .container_id
-                .as_deref()
-                .is_some_and(|id| c.len() >= 6 && id.starts_with(c))
+        is_container(
+            container,
+            self.container_name.as_deref(),
+            self.container_id.as_deref(),
+        )
     }
+}
+
+/// Does `wanted` (a name, or an ID of at least 6 characters) mean this container?
+fn is_container(wanted: &str, name: Option<&str>, id: Option<&str>) -> bool {
+    let wanted = wanted.trim_start_matches('/');
+    name == Some(wanted) || (wanted.len() >= 6 && id.is_some_and(|id| id.starts_with(wanted)))
 }
 
 #[derive(Clone)]
 pub struct ComposeMcp {
-    docker: Arc<Docker>,
+    docker: Docker,
     compose: Compose,
     files: Arc<Files>,
     pub(crate) cfg: Arc<Config>,
     me: Arc<SelfInfo>,
-    tool_router: ToolRouter<Self>,
-    prompt_router: PromptRouter<Self>,
+    /// Shared: the HTTP service clones the server for every request.
+    tool_router: Arc<ToolRouter<Self>>,
+    prompt_router: Arc<PromptRouter<Self>>,
     /// Registry digests by image reference, to spare registry rate limits.
-    digest_cache: DigestCache,
+    digest_cache: Arc<Mutex<HashMap<String, (Instant, String)>>>,
 }
-
-type DigestCache = Arc<Mutex<HashMap<String, (Instant, String)>>>;
 
 /// How long a registry digest is reused.
 const DIGEST_TTL: Duration = Duration::from_secs(30 * 60);
@@ -374,22 +381,24 @@ fn parse_since(s: &str) -> Result<i32, String> {
     if let Ok(ts) = s.parse::<i64>() {
         return i32::try_from(ts).map_err(|_| "Invalid timestamp".into());
     }
-    let (num, unit) = s.split_at(s.len().saturating_sub(1));
-    let n: i64 = num
+    // Split by character, not by byte: a multi-byte last character must not panic.
+    let unit = s.chars().next_back().unwrap_or_default();
+    let n: i64 = s
+        .strip_suffix(unit)
+        .unwrap_or(s)
         .parse()
         .map_err(|_| format!("'{s}' is not a duration (e.g. 15m, 2h, 1d)"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86400,
+    let unit_secs = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
         _ => return Err(format!("'{s}': expected unit s, m, h or d")),
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
-    i32::try_from(now - secs).map_err(|_| "Duration out of range".into())
+    n.checked_mul(unit_secs)
+        .and_then(|secs| now_unix().checked_sub(secs))
+        .and_then(|t| i32::try_from(t).ok())
+        .ok_or_else(|| "Duration out of range".into())
 }
 
 fn split_image(image: &str) -> (String, String) {
@@ -405,6 +414,18 @@ fn split_image(image: &str) -> (String, String) {
         ),
         None => (image.to_string(), "latest".to_string()),
     }
+}
+
+/// Arguments of `compose up -d`; `wait` waits up to 120s until services run (healthy).
+fn up_args(pull: Option<&str>, wait: bool) -> Vec<String> {
+    let mut args = vec!["up".to_string(), "-d".into()];
+    if let Some(policy) = pull {
+        args.extend(["--pull".into(), policy.into()]);
+    }
+    if wait {
+        args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
+    }
+    args
 }
 
 fn run_result(action: &str, project: &str, out: RunOutput) -> ToolResult {
@@ -510,16 +531,18 @@ fn event_matches(ev: &EventMessage, p: &EventsParams) -> bool {
     let attrs = ev.actor.as_ref().and_then(|a| a.attributes.as_ref());
     let attr = |k: &str| attrs.and_then(|a| a.get(k)).map(String::as_str);
     if let Some(proj) = &p.project
-        && attr("com.docker.compose.project") != Some(proj.as_str())
+        && attr(LABEL_PROJECT) != Some(proj.as_str())
     {
         return false;
     }
-    if let Some(c) = &p.container {
-        let c = c.trim_start_matches('/');
-        let id = ev.actor.as_ref().and_then(|a| a.id.as_deref());
-        if attr("name") != Some(c) && !id.is_some_and(|id| c.len() >= 6 && id.starts_with(c)) {
-            return false;
-        }
+    if let Some(c) = &p.container
+        && !is_container(
+            c,
+            attr("name"),
+            ev.actor.as_ref().and_then(|a| a.id.as_deref()),
+        )
+    {
+        return false;
     }
     if p.all {
         return true;
@@ -567,8 +590,8 @@ fn container_activity(c: &ContainerInspectResponse, since: i64) -> Option<Value>
         .filter(|o| !o.is_empty());
     Some(without_nulls(json!({
         "name": c.name.as_deref().map(|n| n.trim_start_matches('/')),
-        "project": label("com.docker.compose.project"),
-        "service": label("com.docker.compose.service"),
+        "project": label(LABEL_PROJECT),
+        "service": label(LABEL_SERVICE),
         "state": state.status.map(|s| s.to_string()),
         "health": health,
         "health_output": health_output,
@@ -693,11 +716,7 @@ fn diff_report(tool: &str, path: &std::path::Path, old: &str, new: &str, max: us
     audit::file_changed(tool, path, &d);
     let mut text = d.text;
     if text.len() > max {
-        let mut end = max;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        text.truncate(text.floor_char_boundary(max));
         text.push_str("\n[… diff truncated …]");
     }
     format!(
@@ -723,33 +742,6 @@ fn name_of(c: &ContainerInspectResponse) -> String {
 /// The image reference a container was created from, e.g. "nginx:alpine".
 fn image_ref_of(c: &ContainerInspectResponse) -> Option<String> {
     c.config.as_ref()?.image.clone()
-}
-
-/// Registry digest of an image reference, reused for DIGEST_TTL.
-async fn remote_digest(
-    docker: &Docker,
-    cache: &DigestCache,
-    image_ref: &str,
-    refresh: bool,
-) -> Result<String, String> {
-    if !refresh
-        && let Some((at, d)) = cache.lock().ok().and_then(|c| c.get(image_ref).cloned())
-        && at.elapsed() < DIGEST_TTL
-    {
-        return Ok(d);
-    }
-    let info = docker
-        .inspect_registry_image(image_ref, None)
-        .await
-        .map_err(|e| updates::registry_error(&e.to_string()))?;
-    let digest = info
-        .descriptor
-        .digest
-        .ok_or("The registry returned no digest")?;
-    if let Ok(mut c) = cache.lock() {
-        c.insert(image_ref.to_string(), (Instant::now(), digest.clone()));
-    }
-    Ok(digest)
 }
 
 /// What is wrong with a container after an update; `None` if it is fine.
@@ -796,8 +788,8 @@ impl ComposeMcp {
     /// Docker engine version, container counts and which compose-mcp tier/compose roots are active.
     #[tool(annotations(read_only_hint = true))]
     async fn docker_info(&self) -> ToolResult {
-        let v = self.docker.version().await.map_err(derr)?;
-        let info = self.docker.info().await.map_err(derr)?;
+        let (v, info) =
+            tokio::try_join!(self.docker.version(), self.docker.info()).map_err(derr)?;
         to_json(&json!({
             "engine_version": v.version,
             "api_version": v.api_version,
@@ -822,25 +814,12 @@ impl ComposeMcp {
     /// List containers with state, health, image, ports and compose project.
     #[tool(annotations(read_only_hint = true))]
     async fn container_list(&self, Parameters(p): Parameters<ContainerListParams>) -> ToolResult {
-        let mut filters = HashMap::new();
-        if let Some(proj) = &p.project {
-            filters.insert(
-                "label".to_string(),
-                vec![format!("com.docker.compose.project={proj}")],
-            );
-        }
-        let list = self
-            .docker
-            .list_containers(Some(ListContainersOptions {
-                all: p.all.unwrap_or(true),
-                filters: (!filters.is_empty()).then_some(filters),
-                ..Default::default()
-            }))
-            .await
-            .map_err(derr)?;
+        let list =
+            list_containers(&self.docker, p.all.unwrap_or(true), p.project.as_deref()).await?;
         let rows: Vec<Value> = list
             .into_iter()
             .map(|c| {
+                let name = summary_name(&c).map(str::to_string);
                 let labels = c.labels.unwrap_or_default();
                 let ports: Vec<String> = c
                     .ports
@@ -853,14 +832,14 @@ impl ComposeMcp {
                     })
                     .collect();
                 json!({
-                    "name": c.names.and_then(|n| n.into_iter().next()).map(|n| n.trim_start_matches('/').to_string()),
+                    "name": name,
                     "id": c.id.as_deref().map(short_id),
                     "image": c.image,
                     "state": c.state.map(|s| s.to_string()),
                     "status": c.status,
                     "health": c.health.and_then(|h| h.status).map(|s| s.to_string()),
-                    "project": labels.get("com.docker.compose.project"),
-                    "service": labels.get("com.docker.compose.service"),
+                    "project": labels.get(LABEL_PROJECT),
+                    "service": labels.get(LABEL_SERVICE),
                     "ports": ports,
                 })
             })
@@ -953,35 +932,22 @@ impl ComposeMcp {
     async fn container_stats(&self, Parameters(p): Parameters<StatsParams>) -> ToolResult {
         let names: Vec<String> = match p.container {
             Some(c) => vec![c],
-            None => self
-                .docker
-                .list_containers(None::<ListContainersOptions>)
-                .await
-                .map_err(derr)?
-                .into_iter()
-                .filter_map(|c| c.names.and_then(|n| n.into_iter().next()))
-                .map(|n| n.trim_start_matches('/').to_string())
+            None => list_containers(&self.docker, false, None)
+                .await?
+                .iter()
+                .filter_map(summary_name)
+                .map(str::to_string)
                 .collect(),
         };
-        let docker = self.docker.clone();
-        let results = join_all(names.into_iter().map(|name| {
-            let docker = docker.clone();
-            async move {
-                let s = docker
-                    .stats(
-                        &name,
-                        Some(StatsOptions {
-                            stream: false,
-                            one_shot: false,
-                        }),
-                    )
-                    .try_next()
-                    .await;
-                match s {
-                    Ok(Some(s)) => stats_summary(&name, &s),
-                    Ok(None) => json!({ "name": name, "error": "no data" }),
-                    Err(e) => json!({ "name": name, "error": e.to_string() }),
-                }
+        let results = join_all(names.iter().map(|name| async move {
+            let options = StatsOptions {
+                stream: false,
+                one_shot: false,
+            };
+            match self.docker.stats(name, Some(options)).try_next().await {
+                Ok(Some(s)) => stats_summary(name, &s),
+                Ok(None) => json!({ "name": name, "error": "no data" }),
+                Err(e) => json!({ "name": name, "error": e.to_string() }),
             }
         }))
         .await;
@@ -1031,7 +997,7 @@ impl ComposeMcp {
                     "scope": n.scope,
                     "internal": n.internal,
                     "subnets": n.ipam.and_then(|i| i.config).unwrap_or_default().into_iter().filter_map(|c| c.subnet).collect::<Vec<_>>(),
-                    "project": n.labels.and_then(|l| l.get("com.docker.compose.project").cloned()),
+                    "project": n.labels.and_then(|l| l.get(LABEL_PROJECT).cloned()),
                 })
             })
             .collect();
@@ -1055,7 +1021,7 @@ impl ComposeMcp {
                     "name": v.name,
                     "driver": v.driver,
                     "mountpoint": v.mountpoint,
-                    "project": v.labels.get("com.docker.compose.project"),
+                    "project": v.labels.get(LABEL_PROJECT),
                 })
             })
             .collect();
@@ -1116,11 +1082,8 @@ impl ComposeMcp {
     #[tool(annotations(read_only_hint = true))]
     async fn compose_read_file(&self, Parameters(p): Parameters<ComposeReadParams>) -> ToolResult {
         let files = match (p.project, p.path) {
-            (Some(name), None) => {
-                let proj = self.compose.managed_project(&name).await?;
-                proj.config_files
-            }
-            (None, Some(path)) => vec![self.compose.resolve_compose_file(&path, false)?],
+            (Some(name), None) => self.compose.managed_project(&name).await?.config_files,
+            (None, Some(path)) => vec![PathBuf::from(path)],
             _ => return Err("Give exactly one of 'project' or 'path'".into()),
         };
         let mut out = String::new();
@@ -1155,47 +1118,20 @@ impl ComposeMcp {
         let now = now_unix();
 
         // Container state: one inspect per (matching) container.
-        let mut filters = HashMap::new();
-        if let Some(proj) = &p.project {
-            filters.insert(
-                "label".to_string(),
-                vec![format!("com.docker.compose.project={proj}")],
-            );
-        }
-        let list = self
-            .docker
-            .list_containers(Some(ListContainersOptions {
-                all: true,
-                filters: (!filters.is_empty()).then_some(filters),
-                ..Default::default()
-            }))
-            .await
-            .map_err(derr)?;
+        let list = list_containers(&self.docker, true, p.project.as_deref()).await?;
         let ids: Vec<String> = list
             .into_iter()
             .filter(|c| {
-                p.container.as_deref().is_none_or(|want| {
-                    let want = want.trim_start_matches('/');
-                    c.names
-                        .iter()
-                        .flatten()
-                        .any(|n| n.trim_start_matches('/') == want)
-                        || c.id
-                            .as_deref()
-                            .is_some_and(|id| want.len() >= 6 && id.starts_with(want))
-                })
+                p.container
+                    .as_deref()
+                    .is_none_or(|want| is_container(want, summary_name(c), c.id.as_deref()))
             })
             .filter_map(|c| c.id)
             .collect();
-        let docker = self.docker.clone();
-        let inspected = join_all(ids.iter().map(|id| {
-            let docker = docker.clone();
-            async move { docker.inspect_container(id, None).await.ok() }
-        }))
-        .await;
-        let mut containers: Vec<Value> = inspected
+        let mut containers: Vec<Value> = self
+            .inspect_all(&ids)
+            .await
             .iter()
-            .flatten()
             .filter_map(|c| container_activity(c, since))
             .collect();
         containers.sort_by(|a, b| {
@@ -1273,7 +1209,7 @@ impl ComposeMcp {
                 let vol = df.volume_usage.unwrap_or_default();
                 let bc = df.build_cache_usage.unwrap_or_default();
                 let str_of = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-                let vol_items = vol.items.clone().unwrap_or_default();
+                let vol_items = vol.items.unwrap_or_default();
                 let unused_volumes: Vec<Value> = vol_items
                     .iter()
                     .filter(|v| v["UsageData"]["RefCount"].as_i64() == Some(0))
@@ -1282,7 +1218,7 @@ impl ComposeMcp {
                         json!({
                             "name": str_of(v, "Name"),
                             "size": human_bytes(v["UsageData"]["Size"].as_i64().unwrap_or(0).max(0) as u64),
-                            "project": v["Labels"]["com.docker.compose.project"].as_str(),
+                            "project": v["Labels"][LABEL_PROJECT].as_str(),
                         })
                     })
                     .collect();
@@ -1335,12 +1271,8 @@ impl ComposeMcp {
     /// and ports of containers with network_mode: host are not visible here.
     #[tool(annotations(read_only_hint = true))]
     async fn port_list(&self) -> ToolResult {
-        let running = self
-            .docker
-            .list_containers(None::<ListContainersOptions>)
-            .await
-            .map_err(derr)?;
-        let host_net: Vec<String> = running
+        let running = list_containers(&self.docker, false, None).await?;
+        let host_net: Vec<&str> = running
             .iter()
             .filter(|c| {
                 c.host_config
@@ -1348,8 +1280,7 @@ impl ComposeMcp {
                     .and_then(|h| h.network_mode.as_deref())
                     == Some("host")
             })
-            .filter_map(|c| c.names.as_ref()?.first().cloned())
-            .map(|n| n.trim_start_matches('/').to_string())
+            .filter_map(summary_name)
             .collect();
         let used = ports::from_containers(&running);
         to_json(&json!({
@@ -1384,42 +1315,26 @@ impl ComposeMcp {
             .collect();
         let lookups: Vec<_> = refs
             .iter()
-            .cloned()
-            .map(|r| {
-                let (docker, cache) = (self.docker.clone(), self.digest_cache.clone());
-                let refresh = p.refresh;
-                async move {
-                    let remote = remote_digest(&docker, &cache, &r, refresh).await;
-                    let tagged = docker
-                        .inspect_image(&r, None::<InspectImageOptions>)
-                        .await
-                        .ok()
-                        .and_then(|i| i.repo_digests)
-                        .unwrap_or_default();
-                    (r, (remote, tagged))
-                }
+            .map(|r| async {
+                let remote = self.remote_digest(r, p.refresh).await;
+                (r.as_str(), (remote, self.repo_digests(r).await))
             })
             .collect();
-        let remote: HashMap<String, (Result<String, String>, Vec<String>)> =
+        let remote: HashMap<&str, (Result<String, String>, Vec<String>)> =
             futures::stream::iter(lookups)
                 .buffer_unordered(4)
                 .collect()
                 .await;
 
         // Digests of the images the containers actually run.
-        let ids: HashSet<String> = containers.iter().filter_map(|c| c.image.clone()).collect();
-        let running: HashMap<String, Vec<String>> = join_all(ids.into_iter().map(|id| {
-            let docker = self.docker.clone();
-            async move {
-                let d = docker
-                    .inspect_image(&id, None::<InspectImageOptions>)
-                    .await
-                    .ok()
-                    .and_then(|i| i.repo_digests)
-                    .unwrap_or_default();
-                (id, d)
-            }
-        }))
+        let ids: HashSet<&str> = containers
+            .iter()
+            .filter_map(|c| c.image.as_deref())
+            .collect();
+        let running: HashMap<&str, Vec<String>> = join_all(
+            ids.into_iter()
+                .map(|id| async move { (id, self.repo_digests(id).await) }),
+        )
         .await
         .into_iter()
         .collect();
@@ -1430,16 +1345,16 @@ impl ComposeMcp {
             let Some(image) = image_ref_of(c) else {
                 continue;
             };
-            let project = label_of(c, "com.docker.compose.project");
-            let service = label_of(c, "com.docker.compose.service");
+            let project = label_of(c, LABEL_PROJECT);
+            let service = label_of(c, LABEL_SERVICE);
             let (status, error) = if updates::is_pinned(&image) {
                 (Status::Pinned, None)
             } else {
-                match remote.get(&image) {
+                match remote.get(image.as_str()) {
                     Some((Ok(digest), tagged)) => {
                         let run = c
                             .image
-                            .as_ref()
+                            .as_deref()
                             .and_then(|id| running.get(id))
                             .map(Vec::as_slice)
                             .unwrap_or_default();
@@ -1582,40 +1497,74 @@ impl ComposeMcp {
 // ---------- Tools: operate ----------
 
 impl ComposeMcp {
+    /// Registry digest of an image reference, reused for DIGEST_TTL.
+    async fn remote_digest(&self, image_ref: &str, refresh: bool) -> Result<String, String> {
+        let cache = &self.digest_cache;
+        if !refresh
+            && let Some((at, d)) = cache.lock().ok().and_then(|c| c.get(image_ref).cloned())
+            && at.elapsed() < DIGEST_TTL
+        {
+            return Ok(d);
+        }
+        let info = self
+            .docker
+            .inspect_registry_image(image_ref, None)
+            .await
+            .map_err(|e| updates::registry_error(&e.to_string()))?;
+        let digest = info
+            .descriptor
+            .digest
+            .ok_or("The registry returned no digest")?;
+        if let Ok(mut c) = cache.lock() {
+            c.insert(image_ref.to_string(), (Instant::now(), digest.clone()));
+        }
+        Ok(digest)
+    }
+
+    /// A local image by reference or ID; `None` if it does not exist.
+    async fn local_image(&self, image: &str) -> Option<ImageInspect> {
+        self.docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .ok()
+    }
+
+    async fn image_id(&self, image: &str) -> Option<String> {
+        self.local_image(image).await?.id
+    }
+
+    async fn repo_digests(&self, image: &str) -> Vec<String> {
+        self.local_image(image)
+            .await
+            .and_then(|i| i.repo_digests)
+            .unwrap_or_default()
+    }
+
+    /// Inspect several containers at once; ones that vanished meanwhile are left out.
+    async fn inspect_all(&self, ids: &[String]) -> Vec<ContainerInspectResponse> {
+        join_all(ids.iter().map(|id| self.docker.inspect_container(id, None)))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     /// Inspect all containers, or those of one compose project (without one-off containers
     /// from `compose run`).
     async fn inspect_containers(
         &self,
         project: Option<&str>,
     ) -> Result<Vec<ContainerInspectResponse>, String> {
-        let filters = project.map(|p| {
-            HashMap::from([(
-                "label".to_string(),
-                vec![format!("com.docker.compose.project={p}")],
-            )])
-        });
-        let list = self
-            .docker
-            .list_containers(Some(ListContainersOptions {
-                all: true,
-                filters,
-                ..Default::default()
-            }))
-            .await
-            .map_err(derr)?;
-        let docker = self.docker.clone();
-        let inspected = join_all(list.into_iter().filter_map(|c| c.id).map(|id| {
-            let docker = docker.clone();
-            async move { docker.inspect_container(&id, None).await.ok() }
-        }))
-        .await;
-        Ok(inspected
+        let ids: Vec<String> = list_containers(&self.docker, true, project)
+            .await?
             .into_iter()
-            .flatten()
-            .filter(|c| {
-                label_of(c, "com.docker.compose.oneoff")
-                    .is_none_or(|v| !v.eq_ignore_ascii_case("true"))
-            })
+            .filter_map(|c| c.id)
+            .collect();
+        Ok(self
+            .inspect_all(&ids)
+            .await
+            .into_iter()
+            .filter(|c| label_of(c, LABEL_ONEOFF).is_none_or(|v| !v.eq_ignore_ascii_case("true")))
             .collect())
     }
 
@@ -1641,15 +1590,7 @@ impl ComposeMcp {
         services: &[String],
         wait: bool,
     ) -> Result<RunOutput, String> {
-        let mut args = vec![
-            "up".to_string(),
-            "-d".into(),
-            "--pull".into(),
-            "never".into(),
-        ];
-        if wait {
-            args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
-        }
+        let mut args = up_args(Some("never"), wait);
         args.extend(services.iter().cloned());
         self.compose.run(proj, &args).await
     }
@@ -1667,7 +1608,7 @@ impl ComposeMcp {
         for svc in services {
             let mine: Vec<&ContainerInspectResponse> = containers
                 .iter()
-                .filter(|c| label_of(c, "com.docker.compose.service").as_ref() == Some(svc))
+                .filter(|c| label_of(c, LABEL_SERVICE).as_ref() == Some(svc))
                 .collect();
             if mine.is_empty() {
                 problems.push(format!("{svc}: no container"));
@@ -1688,11 +1629,7 @@ impl ComposeMcp {
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
-        let running = self
-            .docker
-            .list_containers(None::<ListContainersOptions>)
-            .await
-            .map_err(derr)?;
+        let running = list_containers(&self.docker, false, None).await?;
         Ok(ports::conflicts(&wanted, &ports::from_containers(&running)))
     }
 
@@ -1854,10 +1791,7 @@ impl ComposeMcp {
         if p.force_recreate {
             self.guard_self_project(&proj, &p.services, "compose up --force-recreate")?;
         }
-        let mut args = vec!["up".to_string(), "-d".into(), "--pull".into(), pull.into()];
-        if p.wait.unwrap_or(true) {
-            args.extend(["--wait".into(), "--wait-timeout".into(), "120".into()]);
-        }
+        let mut args = up_args(Some(pull), p.wait.unwrap_or(true));
         if p.force_recreate {
             args.push("--force-recreate".into());
         }
@@ -1933,7 +1867,7 @@ impl ComposeMcp {
             .await?
             .iter()
             .filter_map(|c| {
-                let svc = label_of(c, "com.docker.compose.service")?;
+                let svc = label_of(c, LABEL_SERVICE)?;
                 let image = image_ref_of(c)?;
                 let id = c.image.clone()?;
                 (p.services.is_empty() || p.services.contains(&svc)).then_some((svc, (image, id)))
@@ -1963,11 +1897,7 @@ impl ComposeMcp {
             if updates::is_pinned(image) {
                 continue;
             }
-            if let Ok(img) = self
-                .docker
-                .inspect_image(image, None::<InspectImageOptions>)
-                .await
-                && let Some(new) = img.id
+            if let Some(new) = self.image_id(image).await
                 && &new != old
             {
                 changed.push((svc.clone(), image.clone(), old.clone(), new));
@@ -1989,12 +1919,7 @@ impl ComposeMcp {
         for (svc, image, old, _) in &changed {
             let (repo, _) = split_image(image);
             let keep = format!("{repo}:{}", updates::prev_tag(&proj.name, svc));
-            let earlier = self
-                .docker
-                .inspect_image(&keep, None::<InspectImageOptions>)
-                .await
-                .ok()
-                .and_then(|i| i.id);
+            let earlier = self.image_id(&keep).await;
             match self.tag_image(old, &keep).await {
                 Ok(()) => kept_before.push((keep, earlier)),
                 Err(e) => notes.push(format!("⚠ {svc}: previous image not kept ({e})")),
@@ -2116,7 +2041,7 @@ impl ComposeMcp {
         let mut already = Vec::new();
         for c in self.inspect_containers(Some(&proj.name)).await? {
             let (Some(svc), Some(image), Some(current)) = (
-                label_of(&c, "com.docker.compose.service"),
+                label_of(&c, LABEL_SERVICE),
                 image_ref_of(&c),
                 c.image.clone(),
             ) else {
@@ -2130,12 +2055,7 @@ impl ComposeMcp {
             }
             let (repo, _) = split_image(&image);
             let prev_ref = format!("{repo}:{}", updates::prev_tag(&proj.name, &svc));
-            if let Ok(prev) = self
-                .docker
-                .inspect_image(&prev_ref, None::<InspectImageOptions>)
-                .await
-                && let Some(prev_id) = prev.id
-            {
+            if let Some(prev_id) = self.image_id(&prev_ref).await {
                 if prev_id == current {
                     already.push(svc);
                 } else {
@@ -2204,7 +2124,7 @@ impl ComposeMcp {
         let path = self.compose.resolve_compose_file(&p.path, true)?;
         let dir = path.parent().ok_or("Path has no directory")?.to_path_buf();
         // Remember the directories we create – they are removed again on errors.
-        let mut created: Vec<std::path::PathBuf> = Vec::new();
+        let mut created: Vec<PathBuf> = Vec::new();
         let mut d = dir.as_path();
         while !d.exists() {
             created.push(d.to_path_buf());
@@ -2213,7 +2133,7 @@ impl ComposeMcp {
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| e.to_string())?;
-        let cleanup = |dirs: Vec<std::path::PathBuf>| async move {
+        let cleanup = |dirs: Vec<PathBuf>| async move {
             for d in dirs {
                 let _ = tokio::fs::remove_dir(&d).await;
             }
@@ -2232,36 +2152,24 @@ impl ComposeMcp {
         tokio::fs::write(&tmp, &p.content)
             .await
             .map_err(|e| e.to_string())?;
-        let check = self.compose.validate(&dir, &tmp).await;
-        let check = match check {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                cleanup(created).await;
-                return Err(e);
-            }
-        };
-        if !check.success {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            cleanup(created).await;
-            return Err(format!(
-                "✘ Validation failed, nothing written:\n{}",
-                check.output
-            ));
-        }
-        // Port check on the new content (resolved with the project's .env). A conflict does
-        // not stop the write – the file is valid – but it stops a deploy.
-        let conflicts = match self
+        // Validates the content and resolves it with the project's .env for the port check.
+        let config = match self
             .compose
             .config_json(&dir, std::slice::from_ref(&tmp), None)
             .await
         {
-            Ok(cfg) => self.port_conflicts(&cfg, &[]).await.unwrap_or_default(),
+            Ok(c) => c,
             Err(e) => {
-                tracing::warn!("port check skipped: {e}");
-                Vec::new()
+                let _ = tokio::fs::remove_file(&tmp).await;
+                cleanup(created).await;
+                return Err(format!("✘ Validation failed, nothing written:\n{e}"));
             }
         };
+        // A conflict does not stop the write – the file is valid – but it stops a deploy.
+        let conflicts = self.port_conflicts(&config, &[]).await.unwrap_or_else(|e| {
+            tracing::warn!("port check skipped: {e}");
+            Vec::new()
+        });
 
         let existed = path.exists();
         let old = if existed {
@@ -2316,19 +2224,7 @@ impl ComposeMcp {
                 .ok_or(
                     "Written, but the project for deploy was not found – call compose_up yourself",
                 )?;
-            let out = self
-                .compose
-                .run(
-                    &proj,
-                    &[
-                        "up".into(),
-                        "-d".into(),
-                        "--wait".into(),
-                        "--wait-timeout".into(),
-                        "120".into(),
-                    ],
-                )
-                .await?;
+            let out = self.compose.run(&proj, &up_args(None, true)).await?;
             let res = run_result("up", &proj.name, out);
             msg = match res {
                 Ok(t) => format!("{msg}\n\n{t}"),
@@ -2503,7 +2399,7 @@ impl ComposeMcp {
 // ---------- Handler ----------
 
 impl ComposeMcp {
-    pub fn new(cfg: Arc<Config>, docker: Arc<Docker>, me: Arc<SelfInfo>) -> Self {
+    pub fn new(cfg: Arc<Config>, docker: Docker, me: Arc<SelfInfo>) -> Self {
         let files = Arc::new(Files::new(cfg.grants.clone()));
         let mut router = Self::read_router();
         if !files.grants().is_empty() {
@@ -2528,8 +2424,8 @@ impl ComposeMcp {
             docker,
             cfg,
             me,
-            tool_router: router,
-            prompt_router: prompts,
+            tool_router: Arc::new(router),
+            prompt_router: Arc::new(prompts),
             digest_cache: Arc::default(),
         }
     }
@@ -2666,5 +2562,8 @@ mod tests {
         assert!(parse_since("1700000000").is_ok());
         assert!(parse_since("abc").is_err());
         assert!(parse_since("5x").is_err());
+        assert!(parse_since("").is_err());
+        assert!(parse_since("5µ").is_err()); // multi-byte unit: error, not a panic
+        assert!(parse_since("9223372036854775807d").is_err());
     }
 }

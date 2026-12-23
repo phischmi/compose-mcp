@@ -235,15 +235,12 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 
 ## Releases
 
-Bump the version in `Cargo.toml`, commit, then push a tag (or publish a GitHub release with that tag):
+Raise `version` in `Cargo.toml` (and `Cargo.lock`) and add a `## X.Y.Z` section to `CHANGELOG.md` in a
+pull request. Merging it to `main` builds the image for amd64 and arm64, pushes
+`ghcr.io/phischmi/compose-mcp:X.Y.Z`, `:X.Y` and `:latest`, tags `vX.Y.Z` and creates the GitHub release
+with that section as its notes. CI fails if the section is missing. Do not push tags by hand.
 
-```bash
-git tag v0.4.0 && git push origin v0.4.0
-```
-
-The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.4.0`,
-`:0.4` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
-version in `Cargo.toml`, the build fails.
+To try a change before its release, build `:dev` (amd64 only) from a branch: Actions → CI → "Run workflow".
 
 ## License
 

@@ -19,7 +19,7 @@ reachable from outside. The repository is public (MIT license); images are built
 - `src/files.rs`: granted extra files (`COMPOSE_MCP_READ_PATHS`/`COMPOSE_MCP_WRITE_PATHS`): path guard, secret-name denylist, listing
 - `src/util.rs`: output truncation, env value redaction, formatting, UTC time without chrono, line diff
 - `Dockerfile`: native build stage, cross-compiles to musl with cargo-zigbuild (no QEMU), `FROM scratch` runtime
-- `.github/workflows/ci.yml`: fmt/clippy/test, then a multi-arch image to ghcr.io (tag `vX.Y.Z` → `:X.Y.Z`, `:X.Y`, `:latest`; `main` → `:main`)
+- `.github/workflows/ci.yml`: fmt/clippy/test, then the image: built only (amd64) on pull requests, `:dev` (amd64) via "Run workflow", a multi-arch release on a version bump on `main`. Shared with easy-rustic, dished, dial-in and oxwire: keep everything outside the "project-specific" blocks identical
 
 Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. There are no C dependencies, so a static musl build works.
 
@@ -46,6 +46,11 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - No web UI: settings stay env variables in `.env`. A UI would need its own sign-in and write access to the configuration, which adds attack surface.
 - Everything is in English: code comments, error and log messages, tool descriptions, README.
 
+## Releases
+
+- Raise `version` in `Cargo.toml` (and `Cargo.lock`) in the PR, patch for fixes, minor for features, and add a `## X.Y.Z` section to `CHANGELOG.md`. Merging it to `main` builds `:X.Y.Z`, `:X.Y`, `:latest`, tags `vX.Y.Z` and creates the GitHub release with that section as its notes; CI fails if the section is missing. Do not push tags by hand.
+- Bump the version when a PR is worth deploying, not for every small one. Other pushes to `main` build no image.
+
 ## Status
 
 - Tested against Docker Engine 29.9 and Compose v5.7: all tools, path guard, self-protection, healthcheck.
@@ -54,7 +59,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Private images: `image_pull`, `compose_up`, `compose_pull`, `compose_check_updates` and `compose_update` tested against a password-protected local registry behind `linuxserver/socket-proxy`, also without, with a wrong and with an unreadable login (December 2026).
 - Image build (amd64 and arm64) and the full stack behind `linuxserver/socket-proxy` are tested (December 2026).
   The proxy needs `ALLOW_LOGS: 1` (otherwise logs get a 403) and `DISABLE_IPV6: 1` (hosts without IPv6 in containers).
-- The GitHub workflow runs (tests, multi-arch image, release tags). Still open: deployment on the NAS itself.
+- The GitHub workflow runs (tests, multi-arch image). Still open: deployment on the NAS itself.
 - Not supported: projects with `build:` (use prebuilt images).
 
 ## Possible next steps

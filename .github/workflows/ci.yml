@@ -1,13 +1,18 @@
-# Tests on every push and pull request; container image to GHCR:
-#   push to main   -> ghcr.io/<owner>/compose-mcp:main and :sha-<short>
-#   tag vX.Y.Z     -> :X.Y.Z, :X.Y and :latest (publishing a release pushes the tag)
-#   pull request   -> image is built (Dockerfile check) but not pushed
+# Tests on every pull request and on main. Container images go to GHCR:
+#   pull request         -> image is built (amd64) but not pushed
+#   "Run workflow"       -> :dev from the chosen branch (amd64, for trying it live)
+#   version bump on main -> release: :X.Y.Z, :X.Y and :latest (amd64 + arm64),
+#                           then tag vX.Y.Z and a GitHub release
+# A release is a merged PR that raises `version` in Cargo.toml and adds its
+# "## X.Y.Z" section to CHANGELOG.md, which becomes the release notes.
+#
+# Shared with the sibling repository (see CLAUDE.md): keep everything outside
+# the "project-specific" blocks identical in both.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
   pull_request:
   workflow_dispatch:
 
@@ -16,37 +21,66 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
+
+env:
+  DEV: ${{ github.event_name == 'workflow_dispatch' }}
+  # >>> project-specific
+  # <<< project-specific
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    # >>> project-specific
+    # <<< project-specific
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      # >>> project-specific
+      # <<< project-specific
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+        # >>> project-specific
+        # (none)
+        # <<< project-specific
 
-  image:
-    needs: test
+  # On main: a version in Cargo.toml that has no tag yet is a release. In a
+  # pull request: a new version needs its CHANGELOG.md section.
+  version:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Tag matches the version in Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
+      - id: v
         run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml ($v)"; exit 1
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag is already released"; exit 0
           fi
+          if ! grep -q "^## ${tag#v}\b" CHANGELOG.md; then
+            echo "::error file=CHANGELOG.md::No section \"## ${tag#v}\" for the new version"; exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "Releasing $tag"; echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  image:
+    needs: [test, version]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.version.result == 'success' && (github.event_name != 'push' || needs.version.outputs.tag != '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      RELEASE: ${{ needs.version.outputs.tag != '' }}
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
 
@@ -56,11 +90,10 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-            type=ref,event=branch
-            type=sha,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}},value=${{ env.TAG }},enable=${{ env.RELEASE == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ env.RELEASE == 'true' }}
+            type=raw,value=latest,enable=${{ env.RELEASE == 'true' && !contains(env.TAG, '-') }}
+            type=raw,value=dev,enable=${{ env.DEV == 'true' }}
             type=ref,event=pr
 
       - if: github.event_name != 'pull_request'
@@ -70,16 +103,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Multi-arch image for x86 servers and ARM hosts (Raspberry Pi 4/5, ARM NAS).
-      # The binary is cross-compiled on the amd64 runner, no QEMU (see Dockerfile).
+      # Releases are amd64 and arm64, both cross-compiled on the amd64 runner
+      # without QEMU (see Dockerfile). Pull requests and :dev build amd64 only
+      # and keep their own cache, so they do not evict the release cache.
       - uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ env.RELEASE == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ env.RELEASE == 'true' && 'buildkit' || 'dev' }}
+          cache-to: type=gha,mode=max,scope=${{ env.RELEASE == 'true' && 'buildkit' || 'dev' }}
           provenance: mode=max
           sbom: true
+
+      # Only after the image is pushed, so a failed build leaves no tag. A tag
+      # created with GITHUB_TOKEN starts no further workflow run.
+      - name: Tag and GitHub release
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="${TAG#v}" '/^## /{p = ($2 == v)} p' CHANGELOG.md | tail -n +2 > notes.md
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md

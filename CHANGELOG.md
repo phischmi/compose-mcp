@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1
+
+- The startup log always says which registry logins were found, or why there are none: no `config.json`
+  (volume missing), no login in it, or a credential helper, which is not supported.
+- README: how to use the host's Docker login for private images.
+
 ## 0.4.0
 
 ### Private images

@@ -118,8 +118,10 @@ projects match. Projects outside `STACKS_DIR` are listed (`managed: false`) but 
 ## Private images
 
 compose-mcp can pull and check images from private registries (ghcr.io, Docker Hub, your own). It
-uses Docker's own login file. Logins you made on the host with a plain `docker login` are not visible
-inside the container, so create one for compose-mcp, next to its `compose.yaml`:
+uses Docker's own login file, which has to be mounted into the container. Either create a login just for
+compose-mcp (recommended: it only gets this one token) or use the host's.
+
+**Own login**, next to the `compose.yaml` of compose-mcp:
 
 ```bash
 cd /volume1/docker/compose-mcp
@@ -133,7 +135,21 @@ Then enable the volume in `compose.yaml` and run `docker compose up -d`:
       - ./.docker:/tmp/.docker:ro
 ```
 
-`docker logs compose-mcp` now shows `Registry logins: ghcr.io`.
+**The host's login**, if you already ran `docker login` there: mount that directory instead.
+
+```yaml
+      - /home/<USER>/.docker:/tmp/.docker:ro
+```
+
+- Mount the directory, not just `config.json`: `docker login` replaces the file, and the container would
+  keep seeing the old one.
+- The file is usually only readable by its owner, so it must belong to `PUID`. A login made with
+  `sudo docker login` is in `/root/.docker` and belongs to root: log in again without `sudo` as the
+  `PUID` user.
+- compose-mcp gets every login in that file, with all rights of those tokens.
+
+In both cases, `docker logs compose-mcp` now shows `Registry logins: ghcr.io`. If it
+says `none`, the reason follows in parentheses, e.g. that the file was not found (volume missing).
 
 - **Token:** use one that can only read. GitHub: a classic personal access token with just
   `read:packages`. Docker Hub: an access token with "Read-only" (`docker login -u <USER>`, without a

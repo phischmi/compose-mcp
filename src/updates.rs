@@ -62,11 +62,11 @@ pub fn prev_tag(project: &str, service: &str) -> String {
         .collect()
 }
 
-/// Short, actionable text for a failed registry lookup.
-pub fn registry_error(e: &str) -> String {
+/// Short, actionable text for a failed registry lookup; `logged_in`: with credentials.
+pub fn registry_error(e: &str, logged_in: bool) -> String {
     let lower = e.to_ascii_lowercase();
     if lower.contains("toomanyrequests") || lower.contains("rate limit") {
-        "Registry rate limit reached (Docker Hub limits anonymous pulls, and each check \
+        "Registry rate limit reached (Docker Hub limits pulls, and each check \
          counts as one). Try again later."
             .into()
     } else if lower.contains("403") && lower.contains("forbidden by administrative rules") {
@@ -74,10 +74,16 @@ pub fn registry_error(e: &str) -> String {
     } else if lower.contains("unauthorized")
         || lower.contains("denied")
         || lower.contains("authentication required")
+        || lower.contains("no basic auth credentials")
     {
-        "The registry requires a login (private image); compose-mcp only checks public \
-         images."
-            .into()
+        if logged_in {
+            "The registry rejected the stored login: token expired, or no read access to this \
+             image. The user has to run `docker login` again (README: Private images)."
+        } else {
+            "The image does not exist or is private, and compose-mcp has no login for this \
+             registry (README: Private images)."
+        }
+        .into()
     } else {
         e.lines()
             .next()
@@ -124,12 +130,18 @@ mod tests {
 
     #[test]
     fn errors() {
-        assert!(registry_error("toomanyrequests: You have reached").contains("rate limit"));
-        assert!(registry_error("unauthorized: authentication required").contains("login"));
+        assert!(registry_error("toomanyrequests: You have reached", false).contains("rate limit"));
+        let denied = "unauthorized: authentication required";
+        assert!(registry_error(denied, false).contains("no login"));
+        assert!(registry_error(denied, true).contains("rejected"));
+        assert!(registry_error("Head: no basic auth credentials", false).contains("no login"));
         assert!(
-            registry_error("status code 403: Request forbidden by administrative rules")
-                .contains("DISTRIBUTION")
+            registry_error(
+                "status code 403: Request forbidden by administrative rules",
+                true
+            )
+            .contains("DISTRIBUTION")
         );
-        assert_eq!(registry_error("boom\nmore"), "boom");
+        assert_eq!(registry_error("boom\nmore", false), "boom");
     }
 }

@@ -188,6 +188,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bollard",
  "futures",
  "getrandom",

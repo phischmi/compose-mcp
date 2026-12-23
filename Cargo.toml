@@ -9,6 +9,7 @@ repository = "https://github.com/phischmi/compose-mcp"
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
 bollard = "0.22"
 futures = "0.3.34"
 getrandom = "0.4.3"

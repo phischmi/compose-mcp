@@ -73,6 +73,8 @@ services:
       - ${STACKS_DIR}:${STACKS_DIR}
       # Granted paths outside STACKS_DIR must be mounted the same way, e.g.:
       # - /volume1/traefik:/volume1/traefik
+      # Registry logins for private images, see "Private images" in the README:
+      # - ./.docker:/tmp/.docker:ro
     ports:
       # Only listen on the host's LAN IP (BIND_IP in .env), not on VPN or other interfaces.
       - "${BIND_IP:-0.0.0.0}:8765:8765"

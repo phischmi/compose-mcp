@@ -57,9 +57,9 @@ Good to know:
 - The previous image of each updated service is kept under the tag
   `<image>:compose-mcp-prev-<project>-<service>` (one per service; `image_prune` with
   `all_unused` removes it). A failed update leaves the earlier kept image untouched.
-- Only public images can be checked: compose-mcp has no registry credentials.
+- Private images need a registry login, see [Private images](#private-images).
 - Every check asks the registry once per image, and Docker Hub counts that against its pull
-  limit for anonymous users. Answers are therefore reused for 30 minutes (`refresh: true`
+  limit (higher with a login). Answers are therefore reused for 30 minutes (`refresh: true`
   asks again).
 - compose-mcp does not update itself: run `docker compose pull && docker compose up -d` for
   it by hand.
@@ -114,6 +114,36 @@ To build the image yourself, replace the `image:` line in `compose.yaml` with `b
 **Mount paths 1:1:** `STACKS_DIR` is mounted into the container under the same path as on the host.
 Only then do `working_dir` from the compose labels and relative bind mounts (`./data`) of the managed
 projects match. Projects outside `STACKS_DIR` are listed (`managed: false`) but cannot be controlled.
+
+## Private images
+
+compose-mcp can pull and check images from private registries (ghcr.io, Docker Hub, your own). It
+uses Docker's own login file. Logins you made on the host with a plain `docker login` are not visible
+inside the container, so create one for compose-mcp, next to its `compose.yaml`:
+
+```bash
+cd /volume1/docker/compose-mcp
+docker --config ./.docker login ghcr.io -u <GITHUB_USER>   # password: the access token
+sudo chown -R 1000:10 .docker                              # PUID:PGID from .env
+```
+
+Then enable the volume in `compose.yaml` and run `docker compose up -d`:
+
+```yaml
+      - ./.docker:/tmp/.docker:ro
+```
+
+`docker logs compose-mcp` now shows `Registry logins: ghcr.io`.
+
+- **Token:** use one that can only read. GitHub: a classic personal access token with just
+  `read:packages`. Docker Hub: an access token with "Read-only" (`docker login -u <USER>`, without a
+  registry name).
+- Repeat the `docker login` for more registries or when a token expires. No restart needed.
+- The login is used by `compose_pull`, `compose_up`, `compose_update`, `image_pull` and
+  `compose_check_updates`, and only sent to the registry it belongs to.
+- The token is stored base64-encoded, not encrypted. compose-mcp never returns or logs it, and the
+  file tools refuse `.docker` directories.
+- Credential helpers (`credsStore`, `credHelpers`) do not work inside the container.
 
 ## Granting extra files (e.g. Traefik)
 
@@ -185,6 +215,7 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 | `COMPOSE_MCP_COMPOSE_TIMEOUT_SECS` | `600` | Maximum run time of a compose command |
 | `COMPOSE_MCP_MAX_OUTPUT_BYTES` | `65536` | Output is truncated, keeping the end |
 | `COMPOSE_MCP_LOG` | `info,rmcp=warn` | tracing filter |
+| `DOCKER_CONFIG` | `/tmp/.docker` in the image | Directory with the `config.json` that holds registry logins |
 | `DOCKER_HOST` | Unix socket | the socket proxy in the compose setup |
 
 ## Security: what is protected and what is not
@@ -197,6 +228,7 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 - **Path guard:** Reading and writing only for `compose*.y(a)ml`/`docker-compose*.y(a)ml` below the roots. `..` is rejected, symlinks are resolved and checked. `.env` cannot be read; `compose_env_set` (admin) can only write single variables into it.
 - **Limit of the path guard:** Secrets written directly into compose files are visible through `compose_read_file`. Keep secrets in `.env`: `compose_env_keys` only shows the names.
 - **Environment:** docker-compose only gets the variables it needs (`PATH`, `HOME`, `DOCKER_*`, `TZ`), so a compose file cannot interpolate compose-mcp's own settings such as its token.
+- **Registry logins:** optional, read from a mounted Docker `config.json` that only compose-mcp and docker-compose see. In the `admin` tier this is no hard limit (see above): whoever may write compose files can mount any host file. Use read-only tokens.
 - **Self-protection:** `down`/`stop`/`restart`/`remove`/`force-recreate` on compose-mcp itself is refused.
 - **Audit log:** every tool call that changes something is logged with the target `audit`: client address, tool, arguments, duration and outcome. File contents are replaced by their size and `.env` values by `***`. Written compose files and granted files also get a log line with the diff, so secrets written directly into such files end up in the log. Show it with `docker logs compose-mcp 2>&1 | grep audit`.
 - **Image builds:** projects with `build:` are not supported (`BUILD: 0`). Use a prebuilt image, e.g. from ghcr.io.

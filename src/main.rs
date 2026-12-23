@@ -11,6 +11,7 @@ mod config;
 mod files;
 mod ports;
 mod prompts;
+mod registry;
 mod server;
 mod updates;
 mod util;
@@ -79,6 +80,12 @@ async fn main() -> Result<()> {
         "compose-mcp {} ready",
         env!("CARGO_PKG_VERSION")
     );
+
+    match registry::logins() {
+        Ok(hosts) if hosts.is_empty() => {}
+        Ok(hosts) => tracing::info!("Registry logins: {}", hosts.join(", ")),
+        Err(e) => tracing::warn!("Registry logins not readable, private images will fail: {e}"),
+    }
 
     if stdio_mode {
         let service = proto.serve(stdio()).await?;

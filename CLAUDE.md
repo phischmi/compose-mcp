@@ -54,7 +54,7 @@ Libraries: `rmcp` 3.12 (official SDK), `bollard` 0.22, `axum` 0.8, `tokio`. Ther
 - Private images: `image_pull`, `compose_up`, `compose_pull`, `compose_check_updates` and `compose_update` tested against a password-protected local registry behind `linuxserver/socket-proxy`, also without, with a wrong and with an unreadable login (December 2026).
 - Image build (amd64 and arm64) and the full stack behind `linuxserver/socket-proxy` are tested (December 2026).
   The proxy needs `ALLOW_LOGS: 1` (otherwise logs get a 403) and `DISABLE_IPV6: 1` (hosts without IPv6 in containers).
-- Still open: first run of the GitHub workflow and deployment on the NAS itself.
+- The GitHub workflow runs (tests, multi-arch image, release tags). Still open: deployment on the NAS itself.
 - Not supported: projects with `build:` (use prebuilt images).
 
 ## Possible next steps

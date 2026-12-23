@@ -81,9 +81,8 @@ async fn main() -> Result<()> {
         env!("CARGO_PKG_VERSION")
     );
 
-    match registry::logins() {
-        Ok(hosts) if hosts.is_empty() => {}
-        Ok(hosts) => tracing::info!("Registry logins: {}", hosts.join(", ")),
+    match registry::summary() {
+        Ok(s) => tracing::info!("Registry logins: {s}"),
         Err(e) => tracing::warn!("Registry logins not readable, private images will fail: {e}"),
     }
 

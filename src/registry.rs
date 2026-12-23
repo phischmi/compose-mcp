@@ -16,6 +16,10 @@ const HUB: &str = "docker.io";
 struct DockerConfig {
     #[serde(default)]
     auths: BTreeMap<String, AuthEntry>,
+    #[serde(default, rename = "credsStore")]
+    creds_store: String,
+    #[serde(default, rename = "credHelpers")]
+    cred_helpers: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -56,9 +60,26 @@ fn load() -> Result<DockerConfig, String> {
     })
 }
 
-/// Registries with a usable login, for the startup log.
-pub fn logins() -> Result<Vec<String>, String> {
+/// What the startup log says about registry logins: the registries, or why there are none.
+pub fn summary() -> Result<String, String> {
     let cfg = load()?;
+    let hosts = hosts(&cfg);
+    if !hosts.is_empty() {
+        return Ok(hosts.join(", "));
+    }
+    let path = config_path().unwrap_or_default();
+    let reason = if !path.exists() {
+        "not found"
+    } else if !cfg.creds_store.is_empty() || !cfg.cred_helpers.is_empty() {
+        "keeps its logins in a credential helper, which is not supported"
+    } else {
+        "contains no login"
+    };
+    Ok(format!("none ({} {reason})", path.display()))
+}
+
+/// Registries with a usable login.
+fn hosts(cfg: &DockerConfig) -> Vec<String> {
     let mut hosts: Vec<String> = cfg
         .auths
         .iter()
@@ -67,7 +88,7 @@ pub fn logins() -> Result<Vec<String>, String> {
         .collect();
     hosts.sort();
     hosts.dedup();
-    Ok(hosts)
+    hosts
 }
 
 /// The login for an image's registry, if there is one.
@@ -145,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn hosts() {
+    fn host_names() {
         assert_eq!(image_host("nginx:alpine"), HUB);
         assert_eq!(image_host("me/app"), HUB);
         assert_eq!(image_host("docker.io/me/app"), HUB);
@@ -168,6 +189,7 @@ mod tests {
         assert_eq!(ghcr.username.as_deref(), Some("alice"));
         assert_eq!(ghcr.password.as_deref(), Some("s3:cret"));
         assert_eq!(user(&c, "me/app").as_deref(), Some("hub"));
+        assert_eq!(hosts(&c), ["docker.io", "ghcr.io"]);
         // A login never goes to another registry.
         assert!(find(&c, "quay.io/me/app").is_none());
         assert!(find(&c, "ghcr.io.evil.example/me/app").is_none());
@@ -179,6 +201,8 @@ mod tests {
         let c = cfg(
             r#"{"auths": {"ghcr.io": {}, "quay.io": {"auth": "%%"}}, "credsStore": "desktop"}"#,
         );
+        assert!(hosts(&c).is_empty());
+        assert_eq!(c.creds_store, "desktop");
         assert!(find(&c, "ghcr.io/me/app").is_none());
         assert!(find(&c, "quay.io/me/app").is_none());
         assert!(find(&cfg("{}"), "nginx").is_none());

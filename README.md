@@ -148,8 +148,8 @@ Then enable the volume in `compose.yaml` and run `docker compose up -d`:
   `PUID` user.
 - compose-mcp gets every login in that file, with all rights of those tokens.
 
-In both cases, `docker logs compose-mcp` now shows `Registry logins: ghcr.io`. If the line is missing,
-the container sees no `config.json` or no token in it (see credential helpers below).
+In both cases, `docker logs compose-mcp` now shows `Registry logins: ghcr.io`. If it
+says `none`, the reason follows in parentheses, e.g. that the file was not found (volume missing).
 
 - **Token:** use one that can only read. GitHub: a classic personal access token with just
   `read:packages`. Docker Hub: an access token with "Read-only" (`docker login -u <USER>`, without a

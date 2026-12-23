@@ -46,7 +46,7 @@ use crate::{
     },
     config::{Config, Tier},
     files::Files,
-    ports,
+    ports, registry,
     updates::{self, Status},
     util::{
         drop_keys, fmt_unix_utc, human_bytes, line_diff, now_unix, parse_rfc3339, redact_env_list,
@@ -336,7 +336,7 @@ pub struct CheckUpdatesParams {
     #[serde(default)]
     pub project: Option<String>,
     /// Ask the registries again instead of reusing answers from the last 30 minutes
-    /// (default false; every lookup counts against Docker Hub's anonymous pull limit)
+    /// (default false; every lookup counts against Docker Hub's pull limit)
     #[serde(default)]
     pub refresh: bool,
 }
@@ -1290,8 +1290,8 @@ impl ComposeMcp {
     }
 
     /// Which running images have a newer version in their registry. Compares the digest of
-    /// each container's image with the registry (public images only; registry answers are
-    /// reused for 30 minutes). Apply updates per project with compose_update.
+    /// each container's image with the registry (private images need a registry login on the
+    /// server; registry answers are reused for 30 minutes). Apply updates per project with compose_update.
     #[tool(annotations(read_only_hint = true))]
     async fn compose_check_updates(
         &self,
@@ -1506,11 +1506,13 @@ impl ComposeMcp {
         {
             return Ok(d);
         }
+        let login = registry::login_for(image_ref);
+        let logged_in = login.is_some();
         let info = self
             .docker
-            .inspect_registry_image(image_ref, None)
+            .inspect_registry_image(image_ref, login)
             .await
-            .map_err(|e| updates::registry_error(&e.to_string()))?;
+            .map_err(|e| updates::registry_error(&e.to_string(), logged_in))?;
         let digest = info
             .descriptor
             .digest
@@ -1767,7 +1769,7 @@ impl ComposeMcp {
                 ..Default::default()
             }),
             None,
-            None,
+            registry::login_for(&p.image),
         );
         let mut last = String::new();
         while let Some(ev) = stream.next().await {

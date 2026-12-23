@@ -96,6 +96,7 @@ impl Files {
             .and_then(|n| n.to_str())
             .ok_or("Path has no file name")?;
         check_name(name, write)?;
+        check_docker_login(raw)?;
         let not_granted = || {
             format!(
                 "{} is not {} (COMPOSE_MCP_{}_PATHS)",
@@ -118,6 +119,7 @@ impl Files {
             if let Some(target) = canon.file_name().and_then(|n| n.to_str()) {
                 check_name(target, write)?;
             }
+            check_docker_login(&canon)?;
             return match self.grant_for(&canon) {
                 Some(g) if write && !g.writable => Err(read_only(raw)),
                 Some(_) => Ok(canon),
@@ -182,6 +184,17 @@ fn read_only(path: &Path) -> String {
         "{} is read-only (covered by a READ_PATHS grant, or the tier is below admin)",
         path.display()
     )
+}
+
+/// `.docker` directories hold registry logins (`config.json`).
+fn check_docker_login(path: &Path) -> Result<(), String> {
+    if path.components().any(|c| c.as_os_str() == ".docker") {
+        return Err(format!(
+            "{} lies in a .docker directory (registry logins) and is never accessible",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn check_name(name: &str, write: bool) -> Result<(), String> {
@@ -267,7 +280,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("dyn/sub")).unwrap();
         std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::create_dir_all(base.join("dyn/.docker")).unwrap();
         for f in [
+            "dyn/.docker/config.json",
             "traefik.yml",
             "acme.json",
             "dyn/a.yml",
@@ -305,6 +320,7 @@ mod tests {
         assert!(files.resolve(&p("dyn/new/c.yml"), true).is_ok()); // new file in write grant
         assert!(files.resolve(&p("dyn/new/c.yml"), false).is_err()); // does not exist
         assert!(files.resolve(&p("acme.json"), false).is_err()); // secret
+        assert!(files.resolve(&p("dyn/.docker/config.json"), false).is_err()); // registry logins
         assert!(files.resolve(&p("other/x.yml"), false).is_err()); // not granted
         assert!(files.resolve(&p("dyn/link.yml"), false).is_err()); // symlink out of the grant
         assert!(files.resolve(&p("dyn/../other/x.yml"), false).is_err());

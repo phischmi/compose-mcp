@@ -238,11 +238,11 @@ claude mcp add --scope user --transport http compose-mcp http://192.168.1.10:876
 Bump the version in `Cargo.toml`, commit, then push a tag (or publish a GitHub release with that tag):
 
 ```bash
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
-The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.3.0`,
-`:0.3` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
+The workflow builds the image for amd64 and arm64 and pushes `ghcr.io/phischmi/compose-mcp:0.4.0`,
+`:0.4` and `:latest`. Every push to `main` also produces `:main`. If the tag does not match the
 version in `Cargo.toml`, the build fails.
 
 ## License
